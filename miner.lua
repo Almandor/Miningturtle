@@ -1,11 +1,11 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.6: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+-- Version 0.7: main tunnel, side tunnels, ore veins, torches, trips to the chest,
 --              resume after a restart, sealing of lava and water, shaft down
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.6"
+local VERSION = "0.7"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
 local STARTUP_FILE = "startup/miner_resume.lua"
@@ -85,7 +85,7 @@ local SETTINGS = {
   { key = "check_walls", old = "waende_pruefen", default = true,
     comment = { "false = faster, but misses ores and liquids in the walls." } },
   { key = "seal_liquids", default = true,
-    comment = { "Closes lava and water at the tunnel walls with stone." } },
+    comment = { "Removes lava and water from the tunnels and closes the walls with stone." } },
 }
 
 local function renderValue(value)
@@ -187,6 +187,15 @@ local config, configNews, configBackup = loadConfig()
 ----------------------------------------------------------------------
 
 local TEXTS = {
+  needs_stone = { en = "out of stone", de = "Stein ist alle" },
+  wait_stone = {
+    en = "No stone left to close off water or lava. Please put cobblestone into the chest.",
+    de = "Kein Stein mehr zum Abdichten. Bitte Cobblestone in die Kiste legen.",
+  },
+  liquid_found = {
+    en = "Water or lava, sealing...",
+    de = "Wasser oder Lava, dichte ab...",
+  },
   shaft_start = {
     en = "Shaft: %d blocks down",
     de = "Schacht: %d Bloecke nach unten",
@@ -643,7 +652,12 @@ local function tryMove(side)
   end
 end
 
-local function move(side)
+-- Clears the next block, defined further below.
+local clearAhead
+
+-- "free" is set for paths that are already dug, they are not inspected first.
+local function move(side, free)
+  if not free and not airOnly then clearAhead(side) end
   saveState({ move = side, fuel = turtle.getFuelLevel() })
   local ok, err = tryMove(side)
   saveState()
@@ -653,17 +667,17 @@ end
 -- Drives to a position: height first, then x, then z.
 local function goTo(x, y, z)
   while pos.y ~= y do
-    local ok, err = move(pos.y < y and "up" or "down")
+    local ok, err = move(pos.y < y and "up" or "down", true)
     if not ok then return false, err end
   end
   if pos.x ~= x then face(pos.x < x and 1 or 3) end
   while pos.x ~= x do
-    local ok, err = move("forward")
+    local ok, err = move("forward", true)
     if not ok then return false, err end
   end
   if pos.z ~= z then face(pos.z < z and 0 or 2) end
   while pos.z ~= z do
-    local ok, err = move("forward")
+    local ok, err = move("forward", true)
     if not ok then return false, err end
   end
   return true
@@ -740,6 +754,30 @@ local function findStoneStock()
   return best
 end
 
+-- Stone for closing holes, also if cobblestone is on the keep list.
+local function findSealStone()
+  return findStoneStock() or findItem("minecraft:cobblestone")
+    or findItem("minecraft:cobbled_deepslate")
+end
+
+-- The slots with stone to keep: one stack, or two once liquids were found.
+local function findStoneSlots()
+  local first, keep = findStoneStock(), {}
+  if not first then return keep end
+  keep[first] = true
+  if job and job.liquids then
+    local best, bestCount = nil, 0
+    for slot = 1, 16 do
+      local count = turtle.getItemCount(slot)
+      if slot ~= first and count > bestCount and isTrashSlot(slot) then
+        best, bestCount = slot, count
+      end
+    end
+    if best then keep[best] = true end
+  end
+  return keep
+end
+
 -- Throws away unwanted stone, but never into an inventory.
 -- The stone stock stays unless "everything" is set.
 local function dropTrash(everything)
@@ -755,9 +793,9 @@ local function dropTrash(everything)
   end
   compact()
   local dropped = 0
-  local stock = not everything and findStoneStock()
+  local stock = everything and {} or findStoneSlots()
   for slot = 1, 16 do
-    if slot ~= stock and isTrashSlot(slot) then
+    if not stock[slot] and isTrashSlot(slot) then
       local count = turtle.getItemCount(slot)
       turtle.select(slot)
       if drop() then dropped = dropped + count end
@@ -856,11 +894,11 @@ end
 -- Returns false if something did not fit.
 local function unload(keepSupplies)
   face(chestDirection())
-  local stock = keepSupplies and findStoneStock()
+  local stock = keepSupplies and findStoneSlots() or {}
   local complete = true
   for slot = 1, 16 do
     local item = turtle.getItemDetail(slot)
-    if item and slot ~= stock and not (keepSupplies and matches(item, config.torches)) then
+    if item and not stock[slot] and not (keepSupplies and matches(item, config.torches)) then
       turtle.select(slot)
       turtle.drop()
       if turtle.getItemCount(slot) > 0 then complete = false end
@@ -1033,6 +1071,17 @@ local function serviceAtChest(distance)
     return peripheral.hasType("front", "inventory")
   end)
   waitFor(t("wait_full"), function() return unload(true) end)
+  if not findSealStone() then takeFromChest("minecraft:cobblestone", 64) end
+  if job.needsStone then
+    waitFor(t("wait_stone"), function()
+      for _, name in ipairs({ "minecraft:cobblestone", "minecraft:cobbled_deepslate" }) do
+        if countItem(name) < 128 then takeFromChest(name, 128 - countItem(name)) end
+        if findSealStone() then return true end
+      end
+      return false
+    end)
+    job.needsStone = nil
+  end
   local minimum = 2 * distance + 200
   waitFor(t("wait_fuel"), function()
     refuel(math.max(config.min_fuel, estimateFuel(), minimum))
@@ -1076,8 +1125,7 @@ end
 
 -- A block to close the shaft with: cobblestone, other stone or dirt.
 local function findLid()
-  return findItem("minecraft:cobblestone") or findItem("minecraft:cobbled_deepslate")
-    or findStoneStock() or findItem("minecraft:dirt")
+  return findItem("minecraft:cobblestone") or findSealStone() or findItem("minecraft:dirt")
 end
 
 -- Leaves the parking position. With a shaft, the turtle closes the hole above it
@@ -1178,14 +1226,39 @@ local function checkpoint()
   end
 end
 
--- Closes lava or water in front of the turtle with a stone.
+-- Closes lava or water in front of the turtle with a stone. Fetches stone from
+-- the chest if there is none left.
+local wet = false            -- true if liquid was found in the current column
 local function seal(side)
-  local stone = config.seal_liquids and findStoneStock()
-  if stone then
-    turtle.select(stone)
-    SIDES[side].place()
-    turtle.select(1)
+  if not config.seal_liquids then return end
+  if not wet then say("liquid_found") end
+  wet = true
+  job.liquids = true
+  if not findSealStone() then
+    job.needsStone = true
+    serviceTrip(t("needs_stone"))
   end
+  for _ = 1, 3 do
+    turtle.select(findSealStone() or 1)
+    local placed = SIDES[side].place()
+    turtle.select(1)
+    if placed then return end
+    sleep(0.5)
+  end
+end
+
+-- Clears the block the turtle is about to enter. A turtle takes up a water source
+-- it enters and leaves it behind again, so the source is replaced with a stone
+-- first, which is then dug.
+function clearAhead(side)
+  local s = SIDES[side]
+  local hasBlock, block = s.inspect()
+  if hasBlock and matches(block, LIQUIDS) then
+    if not config.seal_liquids then return end
+    seal(side)
+    hasBlock, block = s.inspect()
+  end
+  if hasBlock and not matches(block, LIQUIDS) and not isProtected(block, side) then s.dig() end
 end
 
 -- Looks in one direction and clears an ore vein there completely.
@@ -1273,6 +1346,32 @@ local function ensureFloor()
   end
 end
 
+-- Goes through a column with liquids again. On every block the walls and the front
+-- are closed before the turtle moves on, so nothing can flow back in.
+local function drainColumn(dir, height)
+  local function closeSides()
+    for _, change in ipairs({ 3, 0, 1 }) do
+      face((dir + change) % 4)
+      probe("forward")
+    end
+  end
+  checkpoint()
+  closeSides()
+  if move("down") then
+    probe("down")
+    closeSides()
+    move("up")
+  end
+  while pos.y < height - 1 and move("up") do
+    checkpoint()
+    closeSides()
+  end
+  probe("up")
+  travel(pos.x, 1, pos.z)
+  wet = false
+  job.washed = true
+end
+
 -- Digs the column in which the turtle stands on y=1 and checks the walls.
 -- "withTorch" prepares the floor for a torch.
 -- Returns false if the flight height is blocked there.
@@ -1300,6 +1399,7 @@ local function digColumn(dir, height, withTorch)
     probeWall(left)
     travel(pos.x, pos.y - 1, pos.z)
   end
+  if wet then drainColumn(dir, height) end
   face(dir)
   return top >= job.flight
 end
@@ -1318,9 +1418,15 @@ local function checkEndWall(dir, height)
   end
 end
 
--- Places a torch below the turtle (which is on y=1).
+-- Places a torch below the turtle (which is on y=1), if there is none yet.
 local function torchBelow()
-  if turtle.detectDown() then return end
+  -- Water that was cut off needs a moment to drain.
+  for _ = 1, 20 do
+    local hasBlock, block = turtle.inspectDown()
+    if not hasBlock then break end
+    if not matches(block, LIQUIDS) then return end
+    sleep(0.5)
+  end
   if not floorReady and move("down") then
     -- There was no stone yet when the column was dug.
     ensureFloor()
@@ -1344,6 +1450,22 @@ end
 
 local function torchDue(distance)
   return distance > 0 and config.torch_spacing > 0 and distance % config.torch_spacing == 0
+end
+
+-- Water may have washed away the last torch of the main tunnel: checks it, seen
+-- from block z.
+local function checkMainTorch(z)
+  if not job.washed or config.torch_spacing == 0 then return end
+  local last = z - z % config.torch_spacing
+  if last > 0 and z - last <= 8 then
+    travel(0, job.flight, z)
+    travel(0, job.flight, last)
+    travel(0, 1, last)
+    floorReady = false
+    torchBelow()
+    travel(0, job.flight, last)
+    travel(0, job.flight, z)
+  end
 end
 
 -- Digs the side tunnel from block job.i on, the turtle stands right before it.
@@ -1379,7 +1501,21 @@ local function digSideTunnel(dir)
     end
   end
   travel(pos.x, job.flight, z)
+  if job.washed and config.torch_spacing > 0 then
+    -- Replace torches that were washed away.
+    for i = reached - 1, 1, -1 do
+      if torchDue(i) then
+        travel(i * step, job.flight, z)
+        travel(i * step, 1, z)
+        floorReady = false
+        torchBelow()
+        travel(i * step, job.flight, z)
+      end
+    end
+  end
   travel(0, job.flight, z)
+  checkMainTorch(z)
+  job.washed = nil
 end
 
 -- Digs block z of the main tunnel. Returns false if the tunnel ends here.
@@ -1469,18 +1605,15 @@ local function mine()
       end
       digSideTunnel(1)
     end
+    checkMainTorch(job.z)
+    job.washed = nil
     job.done = job.z
     job.z, job.stage, job.i = job.z + 1, "column", 1
   end
   job.z, job.i = job.length + 1, 1
-  dropTrash(homeHeight() == 0)
-  local stock = homeHeight() > 0 and findStoneStock()
-  if stock then
-    -- One stone is enough to close the hole at the top.
-    turtle.select(stock)
-    turtle.drop(math.max(turtle.getItemCount(stock) - 1, 0))
-    turtle.select(1)
-  end
+  -- One stack of stone goes into the chest as a supply for the next job.
+  job.liquids = nil
+  dropTrash()
   goHome()
 end
 
