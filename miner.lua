@@ -1,11 +1,11 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.5: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+-- Version 0.5.1: main tunnel, side tunnels, ore veins, torches, trips to the chest,
 --              resume after a restart, sealing of lava and water
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.5"
+local VERSION = "0.5.1"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
 local STARTUP_FILE = "startup/miner_resume.lua"
@@ -1178,9 +1178,25 @@ local function probeWall(dir)
   end
 end
 
+-- Makes sure there is a block below the turtle, for example after mining ore in
+-- the floor or in a cave. Without a floor a torch sticks to the block in front
+-- and drops as soon as the tunnel goes on.
+local floorReady = false
+local function ensureFloor()
+  floorReady = turtle.detectDown()
+  local stone = not floorReady and findStoneStock()
+  if stone then
+    turtle.select(stone)
+    floorReady = turtle.placeDown()
+    turtle.select(1)
+  end
+end
+
 -- Digs the column in which the turtle stands on y=1 and checks the walls.
+-- "withTorch" prepares the floor for a torch.
 -- Returns false if the flight height is blocked there.
-local function digColumn(dir, height)
+local function digColumn(dir, height, withTorch)
+  floorReady = false
   local left, right = (dir + 3) % 4, (dir + 1) % 4
   checkpoint()
   probeWall(left)
@@ -1189,6 +1205,7 @@ local function digColumn(dir, height)
     probe("down")
     probeWall(left)
     probeWall(right)
+    if withTorch then ensureFloor() end
     travel(pos.x, 1, pos.z)
   end
   probeWall(right)
@@ -1220,23 +1237,21 @@ local function checkEndWall(dir, height)
   end
 end
 
--- Places a torch below the turtle (which is on y=1). If the floor is missing,
--- for example in a cave, a stone is placed there first.
+-- Places a torch below the turtle (which is on y=1).
 local function torchBelow()
   if turtle.detectDown() then return end
-  local placed, err = placeTorch(turtle.placeDown)
-  if not placed and err == NO_TORCHES then
-    serviceTrip(NO_TORCHES)
-    placed = placeTorch(turtle.placeDown)
-  end
-  if not placed and move("down") then
-    local stone = findStoneStock()
-    if stone and not turtle.detectDown() then
-      turtle.select(stone)
-      turtle.placeDown()
-    end
+  if not floorReady and move("down") then
+    -- There was no stone yet when the column was dug.
+    ensureFloor()
     travel(pos.x, 1, pos.z)
-    placed = placeTorch(turtle.placeDown)
+  end
+  local placed, err = false, nil
+  if floorReady then
+    placed, err = placeTorch(turtle.placeDown)
+    if not placed and err == NO_TORCHES then
+      serviceTrip(NO_TORCHES)
+      placed = placeTorch(turtle.placeDown)
+    end
   end
   turtle.select(1)
   if placed then
@@ -1263,7 +1278,7 @@ local function digSideTunnel(dir)
       say("side_ends", i - 1, err)
       break
     end
-    if not digColumn(dir, job.sideHeight) then
+    if not digColumn(dir, job.sideHeight, torchDue(i)) then
       say("side_ends", i, t("blocked_above"))
       travel((i - 1) * step, 1, z)
       reached = 0
@@ -1292,7 +1307,7 @@ local function digMainColumn(z)
       return false
     end
   end
-  if not digColumn(0, job.height) then
+  if not digColumn(0, job.height, torchDue(z)) then
     say("main_ends", z, t("blocked_above"))
     return false
   end
