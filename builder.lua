@@ -1,12 +1,12 @@
 -- builder.lua  House building turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.2: house with cellar, storeys and rooms from its dimensions,
+-- Version 0.3: house with cellar, storeys and rooms from its dimensions,
 --              elevators instead of stairs, dry cellars in wet ground
 --
 -- In the game: place the turtle directly beside a chest with building material.
--- The turtle marks the front door, the chest stays outside. The house is built
--- on the side facing away from the chest.
+-- The house is built on the side facing away from the chest. Its front door is in
+-- line with the turtle, two blocks behind it.
 
-local VERSION = "0.2"
+local VERSION = "0.3"
 local CONFIG_FILE = "builder_config.lua"
 local STATE_FILE = "builder_state"
 local STARTUP_FILE = "startup/builder_resume.lua"
@@ -30,9 +30,13 @@ local SETTINGS = {
   { key = "cellar", arg = true, default = true },
   { key = "rooms", arg = true, min = 1, default = 4,
     comment = { "Rooms per storey." } },
-  { key = "clear", arg = true, default = true,
+  { key = "distance", arg = true, min = 0, default = 2,
+    comment = { "Blocks from the turtle to the front door.",
+      "0 = the turtle stands in the door, then the chest blocks it." } },
+  { key = "clear", arg = true, default = true, number = true, min = 1,
     comment = {
-      "Clears trees and hills where the house will stand.",
+      "Clears trees, hills and old houses where the house will stand.",
+      "A number clears only so many blocks above the ground, for example 8.",
       "false = faster, only for flat ground with nothing on it.",
     } },
   { key = "material", arg = true, default = "",
@@ -156,7 +160,8 @@ local function loadConfig()
       outdated = true
       value = setting.default
     end
-    if type(value) ~= type(setting.default) then
+    if type(value) ~= type(setting.default)
+      and not (setting.number and type(value) == "number") then
       error("Config error: '" .. setting.key .. "' must be a " .. type(setting.default), 0)
     end
     config[setting.key] = value
@@ -208,8 +213,8 @@ local TEXTS = {
   },
   forgotten = { en = "Job deleted.", de = "Auftrag geloescht." },
   lost = {
-    en = "I cannot find a clear way home. Place me in the door beside the chest and run: builder resume",
-    de = "Ich finde keinen freien Weg zurueck. Stell mich in die Tuer neben die Kiste und starte: builder resume",
+    en = "I cannot find a clear way home. Place me back beside the chest and run: builder resume",
+    de = "Ich finde keinen freien Weg zurueck. Stell mich wieder neben die Kiste und starte: builder resume",
   },
   no_fuel_here = {
     en = "No fuel. Please put charcoal or coal into the turtle.",
@@ -271,6 +276,10 @@ local TEXTS = {
     de = "Das Haus ist zu klein fuer eine so hohe Treppe. Nimm mehr width oder depth, weniger height oder Aufzuege.",
   },
   bad_switch = { en = "%s must be yes or no", de = "%s muss yes oder no sein" },
+  bad_clear = {
+    en = "%s must be yes, no or a height like 8",
+    de = "%s muss yes, no oder eine Hoehe wie 8 sein",
+  },
   bad_argument = {
     en = "Unknown option: %s\nKnown: %s",
     de = "Unbekannte Angabe: %s\nBekannt: %s",
@@ -347,12 +356,12 @@ local TEXTS = {
     de = "Kiste ist voll, der Rest bleibt in der Turtle.",
   },
   done = {
-    en = "The house is finished. You can remove the turtle and the chest in front of the door.",
-    de = "Das Haus ist fertig. Du kannst die Turtle und die Kiste vor der Tuer wegnehmen.",
+    en = "The house is finished. You can remove the turtle and the chest.",
+    de = "Das Haus ist fertig. Du kannst die Turtle und die Kiste wegnehmen.",
   },
   help = {
-    en = "builder start   build the house\nbuilder check   show needed and missing material\nbuilder map     show the floor plan\nbuilder resume  continue a stopped job\nOptions: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes clear=yes elevators=yes material=ID\nDefaults: edit %s",
-    de = "builder start   Haus bauen\nbuilder check   Bedarf und Fehlendes zeigen\nbuilder map     Grundriss zeigen\nbuilder resume  Auftrag fortsetzen\nAngaben: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes clear=yes elevators=yes material=ID\nStandardwerte: edit %s",
+    en = "builder start   build the house\nbuilder check   show needed and missing material\nbuilder map     show the floor plan\nbuilder resume  continue a stopped job\nOptions: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes elevators=yes clear=yes distance=2 material=ID\nDefaults: edit %s",
+    de = "builder start   Haus bauen\nbuilder check   Bedarf und Fehlendes zeigen\nbuilder map     Grundriss zeigen\nbuilder resume  Auftrag fortsetzen\nAngaben: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes elevators=yes clear=yes distance=2 material=ID\nStandardwerte: edit %s",
   },
 }
 
@@ -427,6 +436,7 @@ end
 
 local job                    -- options and progress of the current job
 local plan                   -- everything calculated from the options
+local homeZ = 0              -- z of the place beside the chest, 0 or less
 
 local function set(grid, x, z, letter) grid[z][x] = letter end
 
@@ -742,16 +752,19 @@ local function sortCells(cells, slab, x, z)
 end
 
 -- Heights the turtle digs at, from top to bottom. It clears the block above and
--- below as well. The lowest floor is dug out while it is being placed.
+-- below as well. The lowest floor is dug out while it is being placed. "clear" is
+-- true, false or the number of blocks to clear above the ground.
 local function digPasses(clear)
   local passes = {}
   local high, low = plan.top, plan.bottom + 1
+  if type(clear) == "number" then high = math.min(high, math.max(clear, 1) - 1) end
+  local start = high
   while high >= low do
     local y = math.max(high - 1, low)
     local lowest = math.max(y - 1, low)
     if clear or lowest < 0 then
       passes[#passes + 1] = {
-        y = y, up = y + 1 <= high, down = y - 1 >= low, first = high == plan.top,
+        y = y, up = y + 1 <= high, down = y - 1 >= low, first = high == start and y >= 1,
       }
     end
     high = lowest - 1
@@ -785,6 +798,7 @@ local function makePlan(options)
     layers = {},
   }
   plan.passes = digPasses(options.clear)
+  homeZ = -(options.distance or 0)
   local x, z = 0, 0
   for y = plan.bottom, plan.top do
     local cells, slab = layerCells(y)
@@ -842,7 +856,7 @@ local function remaining()
   local area = plan.width * plan.depth
   if job.phase == "dig" then left.fuel = left.fuel + (#plan.passes - job.step + 1) * area end
   if job.flooded and job.phase ~= "build" then left.fuel = left.fuel + 3 * area * cellarLayers() end
-  local trip = 2 * (plan.width + plan.depth + plan.top - plan.bottom)
+  local trip = 2 * (plan.width + plan.depth + plan.top - plan.bottom - homeZ)
   local trips = 3 + math.ceil((left.main + left.glass) / 640)
   left.fuel = math.ceil(left.fuel * 1.1) + trip * trips + 100
   return left
@@ -1184,7 +1198,7 @@ end
 local function findChest()
   for _ = 1, 4 do
     if peripheral.hasType("front", "inventory") then
-      pos = { x = 0, y = 0, z = 0, dir = 2 }
+      pos = { x = 0, y = 0, z = homeZ, dir = 2 }
       return true
     end
     turnRight()
@@ -1363,11 +1377,14 @@ end
 -- Ways
 ----------------------------------------------------------------------
 -- The house is dug from top to bottom and built from bottom to top, the turtle
--- is always above the finished part. While digging, the way to the chest leads
--- straight down at the front door. Later there is a wall above the door, so the way
--- leads down in front of the house (z=-1) and backwards through the door. The
--- turtle never turns above the chest: after a restart in the middle of a turn, it
--- could not tell the sides of the chest apart.
+-- is always above the finished part. The way to the chest leads over it, down in
+-- front of the door (z=-1) and on y=1 to the place beside the chest.
+--
+-- With distance=0 the turtle stands in the door and the chest at z=-1. Then the way
+-- leads straight down at the door while digging. Later there is a wall above the
+-- door, so it leads down above the chest and backwards through the door. The turtle
+-- never turns above the chest: after a restart in the middle of a turn, it could not
+-- tell the sides of the chest apart.
 
 local STOP = {}              -- error value for a clean stop
 local stopRequested = false
@@ -1385,9 +1402,9 @@ local function travelHeight()
   return math.max(plan.layers[job.step].y + 1, 1)
 end
 
--- Is there already a wall above the front door?
+-- Does the way lead through the column in front of the door?
 local function goesOutside(height)
-  return job.phase == "build" and height > 2
+  return homeZ < 0 or job.phase == "build" and height > 2
 end
 
 -- From in front of the house (z=-1) into the house, without turning if possible.
@@ -1398,15 +1415,21 @@ end
 -- Drives home with the given function (travel or goTo). Returns false if "go"
 -- fails. Goes to the front first: in the first pass only that way is clear.
 local function goHome(go)
-  if pos.z >= 0 and not (pos.x == 0 and pos.z == 0 and (pos.y == 0 or pos.y == 1)) then
+  local inDoor = homeZ == 0 and pos.x == 0 and pos.z == 0 and (pos.y == 0 or pos.y == 1)
+  if pos.z >= 0 and not inDoor then
     local height = math.max(travelHeight(), pos.y)
     if not (go(pos.x, height, pos.z) and go(pos.x, height, 0) and go(0, height, 0)) then
       return false
     end
     if goesOutside(height) and not go(0, height, -1) then return false end
   end
-  if pos.z < 0 and not (go(0, 1, -1) and enterHouse(go, 1)) then return false end
-  if not (go(0, 1, 0) and go(0, 0, 0)) then return false end
+  if homeZ < 0 then
+    if not go(0, math.min(pos.y, 1), homeZ) then return false end
+  else
+    if pos.z < 0 and not (go(0, 1, -1) and enterHouse(go, 1)) then return false end
+    if not go(0, 1, 0) then return false end
+  end
+  if not go(0, 0, homeZ) then return false end
   atHome = true
   return true
 end
@@ -1477,11 +1500,11 @@ local function goToPlace(x, y, z)
   if atHome then
     atHome = false
     local height = travelHeight()
-    travel(0, 1, 0)
+    travel(0, 1, homeZ)
     if goesOutside(height) then
       travel(0, 1, -1)
       travel(0, height, -1)
-      enterHouse(travel, height)
+      if homeZ == 0 then enterHouse(travel, height) end
     end
     travel(0, height, 0)
     travel(x, height, z)
@@ -1494,7 +1517,7 @@ local function goToPlace(x, y, z)
 end
 
 local function distanceHome()
-  return plan.width + plan.depth + 2 * (plan.top - plan.bottom) + 10
+  return plan.width + plan.depth + 2 * (plan.top - plan.bottom) - homeZ + 10
 end
 
 ----------------------------------------------------------------------
@@ -1673,7 +1696,23 @@ local function passPath(number)
   return path
 end
 
+-- Clears the way from the chest to the front door and the column in front of the
+-- door, where the turtle goes up and down later.
+local function clearFront()
+  travel(0, 1, homeZ)
+  for z = homeZ, -1 do
+    travel(0, 1, z)
+    if z > homeZ then clearBlock("down") end
+  end
+  local top = plan.top + 1
+  if type(job.clear) == "number" then top = math.min(top, job.clear) end
+  travel(0, 1, -1)
+  travel(0, top, -1)
+  goHome(travel)
+end
+
 local function digHouse()
+  if job.clear and job.step == 1 and job.index == 1 then clearFront() end
   while job.step <= #plan.passes do
     local pass = plan.passes[job.step]
     say("digging", job.step, #plan.passes)
@@ -1917,7 +1956,7 @@ local function recover(state)
   expandGuess({ pos = state.pos, trail = state.trail }, state.action, guesses)
   local others = state.others or {}
   local first = guesses[1].pos
-  if job.lost or (#others == 0 and first.x == 0 and first.y == 0 and first.z == 0) then
+  if job.lost or (#others == 0 and first.x == 0 and first.y == 0 and first.z == homeZ) then
     if findChest() then
       job.lost = nil
       return true
@@ -2029,13 +2068,16 @@ local function readOptions(arguments)
     if not setting then error(t("bad_argument", argument, table.concat(names, ", ")), 0) end
     key = setting.key
     if type(setting.default) == "boolean" then
-      value = SWITCHES[value:lower()]
-      if value == nil then error(t("bad_switch", key), 0) end
+      local switch = SWITCHES[value:lower()]
+      if switch == nil and not (setting.number and tonumber(value)) then
+        error(t(setting.number and "bad_clear" or "bad_switch", key), 0)
+      end
+      if switch ~= nil then value = switch end
     end
     options[key] = value
   end
   for key, setting in pairs(known) do
-    if setting.min then
+    if setting.min and type(options[key]) ~= "boolean" then
       local n = tonumber(options[key])
       if not n or n < setting.min or n % 1 ~= 0 then error(t("bad_number", key, setting.min), 0) end
       if setting.max and n > setting.max then error(t("bad_maximum", key, setting.max), 0) end
@@ -2066,6 +2108,7 @@ local function newJob(arguments)
   job = readOptions(arguments)
   chooseElevators()
   makePlan(job)
+  pos.z = homeZ
   if plan.rooms < job.rooms then say("fewer_rooms", plan.rooms) end
   job.phase = #plan.passes > 0 and "dig" or "build"
   job.step, job.index = 1, 1
