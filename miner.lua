@@ -1,11 +1,11 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.5.1: main tunnel, side tunnels, ore veins, torches, trips to the chest,
---              resume after a restart, sealing of lava and water
+-- Version 0.6: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+--              resume after a restart, sealing of lava and water, shaft down
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.5.1"
+local VERSION = "0.6"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
 local STARTUP_FILE = "startup/miner_resume.lua"
@@ -67,6 +67,16 @@ local SETTINGS = {
     comment = { "A torch every so many blocks, 0 = no torches." } },
   { key = "main_length", old = "haupttunnel_laenge", default = 50,
     comment = { "Tunnel sizes. From height 3 on, the turtle travels above your head." } },
+  { key = "depth", default = 0,
+    comment = {
+      "How many blocks below the chest the tunnel floor is. 0 = same level,",
+      "otherwise at least one more than main_height and side_height.",
+    } },
+  { key = "main_direction", default = "auto",
+    comment = {
+      "\"auto\" = away from the chest. With \"north\", \"east\", \"south\" or \"west\",",
+      "north is where the turtle looks when you start the script.",
+    } },
   { key = "main_height", old = "haupttunnel_hoehe", default = 5 },
   { key = "side_length", old = "seitengang_laenge", default = 16 },
   { key = "side_height", old = "seitengang_hoehe", default = 5 },
@@ -177,6 +187,26 @@ local config, configNews, configBackup = loadConfig()
 ----------------------------------------------------------------------
 
 local TEXTS = {
+  shaft_start = {
+    en = "Shaft: %d blocks down",
+    de = "Schacht: %d Bloecke nach unten",
+  },
+  shaft_blocked = {
+    en = "Shaft ends after %d blocks: %s",
+    de = "Schacht endet nach %d Bloecken: %s",
+  },
+  no_lid = {
+    en = "No block to close the hole at the top.",
+    de = "Kein Block, um das Loch oben zu schliessen.",
+  },
+  depth_too_small = {
+    en = "depth must be 0 or at least %d",
+    de = "depth muss 0 oder mindestens %d sein",
+  },
+  bad_direction = {
+    en = "Unknown direction '%s'. Use north, east, south, west or auto.",
+    de = "Unbekannte Richtung '%s'. Moeglich: north, east, south, west, auto.",
+  },
   wait_chunk = {
     en = "Waiting for the area ahead to load...",
     de = "Warte, bis das Gebiet geladen ist...",
@@ -382,8 +412,8 @@ local TEXTS = {
     de = "Fertig. Erze: %d, Fackeln: %d, Treibstoff: %s",
   },
   help = {
-    en = "miner start      mine with the config sizes\nminer start 6 4  main tunnel 6, sides 4\nminer resume     continue a stopped job\nminer test       self test at the chest\nSettings: edit %s",
-    de = "miner start      Mining laut Config\nminer start 6 4  Haupttunnel 6, Seiten 4\nminer resume     Auftrag fortsetzen\nminer test       Selbsttest an der Kiste\nEinstellungen: edit %s",
+    en = "miner start      mine with the config sizes\nminer start 6 4  main tunnel 6, sides 4\nminer start 6 4 30 east  also 30 down, to the east\nminer resume     continue a stopped job\nminer test       self test at the chest\nSettings: edit %s",
+    de = "miner start      Mining laut Config\nminer start 6 4  Haupttunnel 6, Seiten 4\nminer start 6 4 30 east  dazu 30 tief, nach Osten\nminer resume     Auftrag fortsetzen\nminer test       Selbsttest an der Kiste\nEinstellungen: edit %s",
   },
 }
 
@@ -458,8 +488,9 @@ end
 ----------------------------------------------------------------------
 -- Position and movement
 ----------------------------------------------------------------------
--- The start is x=0, y=0, z=0. Direction 0 points away from the chest (+z),
--- 1 is right (+x), 2 points to the chest (-z), 3 is left (-x).
+-- The main tunnel starts at x=0, z=0 with its floor on y=0 and runs in direction 0
+-- (+z). Direction 1 is right (+x), 2 is back (-z), 3 is left (-x). The turtle
+-- parks beside the chest at x=0, y=depth, z=0, with a shaft in between.
 
 local pos = { x = 0, y = 0, z = 0, dir = 0 }
 local DX = { [0] = 0, 1, 0, -1 }
@@ -472,6 +503,10 @@ local saving = false         -- true while a job runs that can be resumed
 local airOnly = false        -- true: move only through free blocks, dig nothing
 local currentVein            -- after a restart: the vein the turtle was in
 local otherGuesses = {}      -- after a restart: other possible positions and trails
+
+-- Height of the parking position and direction of the chest there.
+local function homeHeight() return job and job.depth or 0 end
+local function chestDirection() return job and job.chestDir or 2 end
 
 local function copyPosition(p)
   return { x = p.x, y = p.y, z = p.z, dir = p.dir }
@@ -576,7 +611,10 @@ local function tryMove(side)
       if hasBlock and isProtected(block, side) then
         return false, t("protected", block.name)
       end
-      if airOnly and not (hasBlock and matches(block, FALLING)) then
+      -- The lid of the shaft was placed by the turtle itself.
+      local isLid = side == "up" and pos.x == 0 and pos.z == 0
+        and job and job.lid == pos.y + 1
+      if airOnly and not isLid and not (hasBlock and matches(block, FALLING)) then
         return false, t("blocked", block and block.name or "?")
       end
       -- Gravel keeps falling, so dig repeatedly.
@@ -734,11 +772,12 @@ end
 ----------------------------------------------------------------------
 
 -- Looks for the chest on all sides, which also defines the directions.
+-- Returns the number of right turns it took, or false.
 local function findChest()
-  for _ = 1, 4 do
+  for turns = 0, 3 do
     if peripheral.hasType("front", "inventory") then
-      pos = { x = 0, y = 0, z = 0, dir = 2 }
-      return true
+      pos = { x = 0, y = homeHeight(), z = 0, dir = chestDirection() }
+      return turns
     end
     turnRight()
   end
@@ -772,7 +811,7 @@ end
 
 -- Takes up to "amount" of an item from the chest.
 local function takeFromChest(name, amount)
-  face(2)
+  face(chestDirection())
   local before = countItem(name)
   local chest = peripheral.wrap("front")
   if not chest or not chest.list then return 0, t("no_chest") end
@@ -816,7 +855,7 @@ end
 -- Puts everything into the chest, optionally except torches and stone stock.
 -- Returns false if something did not fit.
 local function unload(keepSupplies)
-  face(2)
+  face(chestDirection())
   local stock = keepSupplies and findStoneStock()
   local complete = true
   for slot = 1, 16 do
@@ -965,7 +1004,7 @@ local function travel(x, y, z)
 end
 
 local function distanceHome()
-  return #trail + math.abs(pos.x) + math.abs(pos.z) + math.abs(pos.y - 1) + 8
+  return #trail + math.abs(pos.x) + math.abs(pos.z) + math.abs(pos.y - 1) + 8 + homeHeight()
 end
 
 -- Estimated fuel for the rest of the job, with some reserve.
@@ -974,7 +1013,7 @@ local function estimateFuel()
   local sidesLeft = 2 * (math.floor(job.length / job.spacing) - math.floor(job.done / job.spacing))
   local main = mainLeft * (2 * job.height - 1)
   local sides = sidesLeft * job.sideLength * (2 * job.sideHeight + 1)
-  return math.ceil((main + sides) * 1.2) + 6 * job.length + 300
+  return math.ceil((main + sides) * 1.2) + 6 * (job.length + homeHeight()) + 300
 end
 
 -- Repeats "check" until it succeeds. Gives up when Q was pressed.
@@ -989,7 +1028,7 @@ end
 
 -- Unloads, refuels and fetches torches. "distance" is the way to the work.
 local function serviceAtChest(distance)
-  face(2)
+  face(chestDirection())
   waitFor(t("wait_chest"), function()
     return peripheral.hasType("front", "inventory")
   end)
@@ -1032,12 +1071,54 @@ local function goHome(go)
     if (px ~= 0 or pz ~= 0) and not go(0, job.flight, pz) then return false end
     if pz ~= 0 and not go(0, job.flight, 0) then return false end
   end
-  return go(0, 0, 0)
+  return go(0, homeHeight(), 0)
 end
 
--- Drives from the start into column (x, z), arriving on y=1.
-local function goToColumn(x, z)
-  if x == 0 and z == 0 then return travel(0, 1, 0) end
+-- A block to close the shaft with: cobblestone, other stone or dirt.
+local function findLid()
+  return findItem("minecraft:cobblestone") or findItem("minecraft:cobbled_deepslate")
+    or findStoneStock() or findItem("minecraft:dirt")
+end
+
+-- Leaves the parking position. With a shaft, the turtle closes the hole above it
+-- as soon as it is through and has a block for that.
+local function leaveHome()
+  if homeHeight() == 0 then return end
+  travel(0, homeHeight() - 1, 0)
+  while pos.y > job.height do
+    travel(0, pos.y - 1, 0)
+    local slot = findLid()
+    if slot then
+      job.lid = pos.y + 1
+      saveState()
+      turtle.select(slot)
+      turtle.placeUp()
+      turtle.select(1)
+      return
+    end
+  end
+  say("no_lid")
+end
+
+-- Closes the hole below the parked turtle, for when it is picked up.
+local function closeShaft()
+  if homeHeight() == 0 or turtle.detectDown() then return end
+  if not findLid() then takeFromChest("minecraft:cobblestone", 1) end
+  local slot = findLid()
+  if slot then
+    turtle.select(slot)
+    turtle.placeDown()
+    turtle.select(1)
+  else
+    say("no_lid")
+  end
+end
+
+-- Drives from the chest into column (x, z), arriving on y=1. In the column of the
+-- shaft another height can be given.
+local function goToColumn(x, z, y)
+  leaveHome()
+  if x == 0 and z == 0 then return travel(0, y or 1, 0) end
   local px, pz = previousColumn(x, z)
   if px ~= 0 or pz ~= 0 then
     travel(0, job.flight, 0)
@@ -1056,7 +1137,7 @@ end
 -- Drives from the start back to the remembered place in the vein.
 local function returnToVein()
   local way, back = job.vein.way, job.vein.back
-  goToColumn(way[1].x, way[1].z)
+  goToColumn(way[1].x, way[1].z, way[1].y)
   for _, p in ipairs(way) do
     travel(p.x, p.y, p.z)
     trail[#trail + 1] = copyPosition(p)
@@ -1078,7 +1159,7 @@ local function serviceTrip(reason)
   serviceAtChest(distance)
   if stopRequested then error(STOP, 0) end
   if job.vein then return returnToVein() end
-  goToColumn(back.x, back.z)
+  goToColumn(back.x, back.z, back.y)
   travel(back.x, back.y, back.z)
   face(back.dir)
 end
@@ -1285,12 +1366,17 @@ local function digSideTunnel(dir)
       break
     end
     reached = i
-    if torchDue(i) then torchBelow() end
+    -- The last torch waits until the wall behind it is checked.
+    if torchDue(i) and i < job.sideLength then torchBelow() end
     job.i = i + 1
   end
   if reached > 0 then
     face(dir)
     checkEndWall(dir, job.sideHeight)
+    if torchDue(reached) then
+      travel(pos.x, 1, z)
+      torchBelow()
+    end
   end
   travel(pos.x, job.flight, z)
   travel(0, job.flight, z)
@@ -1311,19 +1397,59 @@ local function digMainColumn(z)
     say("main_ends", z, t("blocked_above"))
     return false
   end
+  if z == 0 and homeHeight() > 0 then
+    -- Below the shaft there is a wall behind the start as well.
+    checkEndWall(2, job.height)
+    travel(0, 1, z)
+  end
+  if z == job.length then
+    checkEndWall(0, job.height)
+    travel(0, 1, z)
+  end
   if torchDue(z) then torchBelow() end
-  if z == job.length then checkEndWall(0, job.height) end
+  return true
+end
+
+-- Digs the shaft down to the main tunnel and checks its walls. Everything above
+-- job.shaftY is already done. Returns false if the way down is blocked.
+local function digShaft()
+  goToColumn(0, 0, job.shaftY)
+  while pos.y >= job.height do
+    job.shaftY = pos.y
+    checkpoint()
+    local dir = pos.dir
+    for i = 0, 3 do probeWall((dir + i) % 4) end
+    local ok, err = move("down")
+    if not ok then
+      say("shaft_blocked", homeHeight() - pos.y, err)
+      return false
+    end
+  end
+  while pos.y > 1 do
+    local ok, err = move("down")
+    if not ok then
+      say("shaft_blocked", homeHeight() - pos.y, err)
+      return false
+    end
+  end
   return true
 end
 
 -- Works from job.z, job.stage and job.i on. The turtle starts at the chest.
 local function mine()
-  serviceAtChest(job.z + job.i + (job.vein and #job.vein.way or 0) + 8)
+  serviceAtChest(job.z + job.i + (job.vein and #job.vein.way or 0) + 8 + homeHeight())
   if stopRequested then error(STOP, 0) end
   if job.vein then finishVein() end
 
   if job.z <= job.length then
-    if job.stage == "column" then
+    if job.stage == "shaft" then
+      say("shaft_start", homeHeight())
+      if digShaft() then
+        job.stage = "column"
+      else
+        job.z = job.length + 1
+      end
+    elseif job.stage == "column" then
       goToColumn(0, math.max(job.z - 1, 0))
     else
       goToColumn((job.i - 1) * (job.stage == "left" and -1 or 1), job.z)
@@ -1347,7 +1473,14 @@ local function mine()
     job.z, job.stage, job.i = job.z + 1, "column", 1
   end
   job.z, job.i = job.length + 1, 1
-  dropTrash(true)
+  dropTrash(homeHeight() == 0)
+  local stock = homeHeight() > 0 and findStoneStock()
+  if stock then
+    -- One stone is enough to close the hole at the top.
+    turtle.select(stock)
+    turtle.drop(math.max(turtle.getItemCount(stock) - 1, 0))
+    turtle.select(1)
+  end
   goHome()
 end
 
@@ -1467,6 +1600,7 @@ local function runJob()
     if not ok and err ~= STOP then error(err, 0) end
     stopped = not ok
   end, listenForStop)
+  closeShaft()
   if not unload() then say("rest_stays") end
   saveState()
   disableAutostart()
@@ -1479,26 +1613,48 @@ local function runJob()
   say("done", job.ores, job.torches, tostring(turtle.getFuelLevel()))
 end
 
-local function start(length, sideLength)
-  job = {
+local DIRECTIONS = {
+  auto = false, north = 0, east = 1, south = 2, west = 3,
+  n = 0, e = 1, s = 2, w = 3, nord = 0, ost = 1, sued = 2,
+}
+
+local function start(length, sideLength, depth, direction)
+  direction = tostring(direction or config.main_direction):lower()
+  if DIRECTIONS[direction] == nil then error(t("bad_direction", direction), 0) end
+
+  local new = {
     length = wholeNumber(length or config.main_length, "main_length", 1),
     height = wholeNumber(config.main_height, "main_height", 2),
     sideLength = wholeNumber(sideLength or config.side_length, "side_length", 0),
     sideHeight = wholeNumber(config.side_height, "side_height", 2),
     spacing = wholeNumber(config.side_spacing, "side_spacing", 2),
+    -- "-40" means the same as "40": 40 blocks down.
+    depth = wholeNumber(math.abs(tonumber(depth or config.depth) or -0.5), "depth", 0),
     -- Progress: block z of the main tunnel, then block i of a side tunnel.
     z = 0, stage = "column", i = 1, done = -1,
     ores = 0, torches = 0,
   }
-  job.flight = math.min(2, job.height - 1, job.sideHeight - 1)
+  new.flight = math.min(2, new.height - 1, new.sideHeight - 1)
   wholeNumber(config.torch_spacing, "torch_spacing", 0)
-  say("start_main", VERSION, job.length, job.height)
-  say("start_side", job.sideLength, job.sideHeight)
+  local minimum = math.max(new.height, new.sideHeight) + 1
+  if new.depth > 0 then
+    if new.depth < minimum then error(t("depth_too_small", minimum), 0) end
+    new.stage, new.shaftY = "shaft", new.depth - 2
+  end
+
+  say("start_main", VERSION, new.length, new.height)
+  say("start_side", new.sideLength, new.sideHeight)
   say("press_q")
-  if not findChest() then
+  local turns = findChest()
+  if not turns then
     say("no_chest_found")
     return
   end
+  -- The direction the turtle looked in at the start counts as north.
+  new.chestDir = 2
+  if DIRECTIONS[direction] then new.chestDir = (turns - DIRECTIONS[direction]) % 4 end
+  job = new
+  pos = { x = 0, y = new.depth, z = 0, dir = new.chestDir }
   runJob()
 end
 
@@ -1526,11 +1682,11 @@ end
 
 ----------------------------------------------------------------------
 
-local command, arg1, arg2 = ...
+local command, arg1, arg2, arg3, arg4 = ...
 if command == "test" then
   selfTest()
 elseif command == "start" then
-  start(arg1, arg2)
+  start(arg1, arg2, arg3, arg4)
 elseif command == "resume" then
   resume()
 else
