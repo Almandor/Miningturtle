@@ -1,11 +1,12 @@
 -- builder.lua  House building turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.1: house with cellar, storeys and rooms from its dimensions
+-- Version 0.2: house with cellar, storeys and rooms from its dimensions,
+--              elevators instead of stairs, dry cellars in wet ground
 --
 -- In the game: place the turtle directly beside a chest with building material.
 -- The turtle marks the front door, the chest stays outside. The house is built
 -- on the side facing away from the chest.
 
-local VERSION = "0.1"
+local VERSION = "0.2"
 local CONFIG_FILE = "builder_config.lua"
 local STATE_FILE = "builder_state"
 local STARTUP_FILE = "startup/builder_resume.lua"
@@ -23,7 +24,9 @@ local SETTINGS = {
     comment = { "Outer size of the house. Width is left to right, seen from the chest." } },
   { key = "depth", arg = true, min = 5, default = 9 },
   { key = "floors", arg = true, min = 1, default = 2,
-    comment = { "Storeys above the ground, each 3 blocks high inside." } },
+    comment = { "Storeys above the ground." } },
+  { key = "height", arg = true, min = 3, max = 9, default = 3,
+    comment = { "Height of the rooms inside, 3 to 9." } },
   { key = "cellar", arg = true, default = true },
   { key = "rooms", arg = true, min = 1, default = 4,
     comment = { "Rooms per storey." } },
@@ -35,6 +38,9 @@ local SETTINGS = {
   { key = "material", arg = true, default = "",
     comment = { "Building block, for example \"minecraft:stone_bricks\".",
       "Empty = the most common block in the chest." } },
+  { key = "elevators", arg = true, default = true,
+    comment = { "Elevators instead of stairs, if there are enough in the chest:",
+      "one per storey, and one for the cellar." } },
   { key = "check_seconds", min = 5, default = 60,
     comment = { "Out of material or fuel: look into the chest every so many seconds." } },
   { key = "fuels", default = { "minecraft:charcoal", "minecraft:coal" },
@@ -46,7 +52,9 @@ local SETTINGS = {
     comment = { "Items used as torches. Without them it stays dark." } },
   { key = "glass",
     default = { "#c:glass_blocks", "#c:glass_panes", "minecraft:glass", "minecraft:glass_pane" },
-    comment = { "Items used for windows. Without them the walls are closed." } },
+    comment = { "Items used for windows. Without them the holes stay open." } },
+  { key = "elevator_blocks", default = { "elevatorid:elevator_*" },
+    comment = { "Elevator blocks, normally those of ElevatorMod." } },
   { key = "not_building",
     comment = { "Never chosen as building block." },
     default = {
@@ -257,6 +265,11 @@ local TEXTS = {
     en = "%s must be a whole number of at least %d",
     de = "%s muss eine ganze Zahl ab %d sein",
   },
+  bad_maximum = { en = "%s must be at most %d", de = "%s darf hoechstens %d sein" },
+  no_stairs = {
+    en = "The house is too small for stairs of this height. Use more width or depth, a smaller height, or elevators.",
+    de = "Das Haus ist zu klein fuer eine so hohe Treppe. Nimm mehr width oder depth, weniger height oder Aufzuege.",
+  },
   bad_switch = { en = "%s must be yes or no", de = "%s muss yes oder no sein" },
   bad_argument = {
     en = "Unknown option: %s\nKnown: %s",
@@ -267,8 +280,8 @@ local TEXTS = {
     de = "Es passen nur %d Raeume pro Stockwerk.",
   },
   house = {
-    en = "House %d x %d, storeys: %d, cellar: %s, rooms: %d",
-    de = "Haus %d x %d, Stockwerke: %d, Keller: %s, Raeume: %d",
+    en = "House %d x %d, storeys: %d, height: %d, cellar: %s, rooms: %d",
+    de = "Haus %d x %d, Stockwerke: %d, Hoehe: %d, Keller: %s, Raeume: %d",
   },
   yes = { en = "yes", de = "ja" },
   no = { en = "no", de = "nein" },
@@ -281,22 +294,48 @@ local TEXTS = {
     de = "Keine Kiste gefunden. Stell die Turtle direkt neben die Kiste.",
   },
   needs = {
-    en = "Needed: %d blocks (%.1f stacks), %d glass, %d torches, about %d fuel",
-    de = "Bedarf: %d Bloecke (%.1f Stacks), %d Glas, %d Fackeln, etwa %d Treibstoff",
+    en = "Needed: %d blocks (%.1f stacks), %d glass, %d torches, about %d charcoal",
+    de = "Bedarf: %d Bloecke (%.1f Stacks), %d Glas, %d Fackeln, etwa %d Holzkohle",
   },
   material = { en = "Material: %s", de = "Material: %s" },
   stock = {
-    en = "Available: %d blocks, %d glass, %d torches",
-    de = "Vorhanden: %d Bloecke, %d Glas, %d Fackeln",
+    en = "Available: %d blocks, %d glass, %d torches, %d charcoal",
+    de = "Vorhanden: %d Bloecke, %d Glas, %d Fackeln, %d Holzkohle",
   },
   missing = {
-    en = "%d blocks are missing. I start anyway, please refill the chest later.",
-    de = "Es fehlen %d Bloecke. Ich fange trotzdem an, bitte spaeter nachfuellen.",
+    en = "Missing: %d blocks, %d glass, %d torches, %d charcoal",
+    de = "Es fehlen: %d Bloecke, %d Glas, %d Fackeln, %d Holzkohle",
   },
-  missing_extras = {
-    en = "Too little glass or torches: the rest is built without.",
-    de = "Zu wenig Glas oder Fackeln: der Rest wird ohne gebaut.",
+  nothing_missing = { en = "Everything is there.", de = "Es ist alles da." },
+  starts_anyway = {
+    en = "I start anyway. Please refill blocks and charcoal later, missing glass and torches are left out.",
+    de = "Ich fange trotzdem an. Bloecke und Holzkohle bitte nachfuellen, fehlendes Glas und Fackeln lasse ich weg.",
   },
+  no_material = {
+    en = "There is no building material in the chest.",
+    de = "In der Kiste ist kein Baumaterial.",
+  },
+  check_no_chest = {
+    en = "No chest beside the turtle, so I cannot say what is missing.",
+    de = "Neben der Turtle steht keine Kiste, darum weiss ich nicht, was fehlt.",
+  },
+  elevators = {
+    en = "Elevators instead of stairs: %d",
+    de = "Aufzuege statt Treppe: %d",
+  },
+  few_elevators = {
+    en = "Only %d of %d elevators in the chest, building stairs.",
+    de = "Nur %d von %d Aufzuegen in der Kiste, baue eine Treppe.",
+  },
+  wait_elevators = {
+    en = "Please put %d elevators back into the chest. Checking regularly.",
+    de = "Bitte wieder %d Aufzuege in die Kiste legen. Ich schaue regelmaessig nach.",
+  },
+  sealing = {
+    en = "Water or lava in the cellar. Sealing, layer %d of %d",
+    de = "Wasser oder Lava im Keller. Dichte ab, Schicht %d von %d",
+  },
+  draining = { en = "Draining, layer %d of %d", de = "Lege trocken, Schicht %d von %d" },
   digging = { en = "Digging, pass %d of %d", de = "Aushub, Durchgang %d von %d" },
   building = { en = "Building layer %d of %d", de = "Baue Schicht %d von %d" },
   wet = {
@@ -312,8 +351,8 @@ local TEXTS = {
     de = "Das Haus ist fertig. Du kannst die Turtle und die Kiste vor der Tuer wegnehmen.",
   },
   help = {
-    en = "builder start   build the house\nbuilder plan    show the material needed\nbuilder map     show the floor plan\nbuilder resume  continue a stopped job\nOptions: width=11 depth=9 floors=2 rooms=4 cellar=yes clear=yes material=ID\nDefaults: edit %s",
-    de = "builder start   Haus bauen\nbuilder plan    Materialbedarf zeigen\nbuilder map     Grundriss zeigen\nbuilder resume  Auftrag fortsetzen\nAngaben: width=11 depth=9 floors=2 rooms=4 cellar=yes clear=yes material=ID\nStandardwerte: edit %s",
+    en = "builder start   build the house\nbuilder check   show needed and missing material\nbuilder map     show the floor plan\nbuilder resume  continue a stopped job\nOptions: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes clear=yes elevators=yes material=ID\nDefaults: edit %s",
+    de = "builder start   Haus bauen\nbuilder check   Bedarf und Fehlendes zeigen\nbuilder map     Grundriss zeigen\nbuilder resume  Auftrag fortsetzen\nAngaben: width=11 depth=9 floors=2 height=3 rooms=4 cellar=yes clear=yes elevators=yes material=ID\nStandardwerte: edit %s",
   },
 }
 
@@ -382,10 +421,10 @@ end
 -- floor starts at y=0. Every storey uses the same plan, one letter per block:
 --   #  wall         W  window (wall in the cellar)   D  doorway
 --   E  front door   .  floor                         T  torch on the floor
---   0  foot of the stairs, 1 to 3 the steps, climbing around in a circle
--- A storey is 3 blocks high, plus 1 for the floor above it.
+--   0  foot of the stairs, 1 to 9 the steps, climbing around in a circle
+--   A  elevator in the floor, instead of the stairs
+-- Every storey ends with the floor of the next one, or the roof.
 
-local STOREY = 4
 local job                    -- options and progress of the current job
 local plan                   -- everything calculated from the options
 
@@ -433,7 +472,7 @@ local NEIGHBOURS = { { 0, 1 }, { 1, 0 }, { 0, -1 }, { -1, 0 } }
 
 -- Floor where a player can walk.
 local function isWalkable(letter)
-  return letter == "." or letter == "D" or letter == "0"
+  return letter == "." or letter == "D" or letter == "0" or letter == "A"
 end
 
 -- Checks that every place on the floor can be reached from the front door.
@@ -536,8 +575,39 @@ local function addTorches(grid, rooms)
   end
 end
 
--- Tries to draw the plan with exactly this number of rooms.
-local function drawPlan(x1, x2, depth, count, needStairs)
+-- All ways to put the stairs into a corner of the house, preferably at the back.
+-- They climb around in a rectangle two blocks wide. It is long enough that the next
+-- storey's stairs fit exactly above. Returns lists of cells, the foot first.
+local function stairPlaces(x1, x2, depth, height)
+  local places = {}
+  local long = math.ceil((height + 1) / 2)
+  for _, corner in ipairs({ { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } }) do
+    for _, size in ipairs({ { long, 2 }, { 2, long } }) do
+      local w, d = size[1], size[2]
+      if w <= x2 - x1 - 1 and d <= depth - 2 then
+        local x = corner[1] == 1 and x2 - w or x1 + 1
+        local z = corner[2] == 1 and depth - 1 - d or 1
+        local ring = {}
+        for i = 0, w - 1 do ring[#ring + 1] = { x + i, z } end
+        for i = 1, d - 1 do ring[#ring + 1] = { x + w - 1, z + i } end
+        for i = w - 2, 0, -1 do ring[#ring + 1] = { x + i, z + d - 1 } end
+        for i = d - 2, 1, -1 do ring[#ring + 1] = { x, z + i } end
+        for start = 0, #ring - 1 do
+          for _, direction in ipairs({ 1, -1 }) do
+            local cells = {}
+            for step = 0, height do cells[step] = ring[(start + direction * step) % #ring + 1] end
+            places[#places + 1] = cells
+          end
+        end
+      end
+    end
+  end
+  return places
+end
+
+-- Tries to draw the plan with exactly this number of rooms. "way" is the way
+-- between the storeys: "stairs", "elevator" or nil.
+local function drawPlan(x1, x2, depth, height, count, way)
   local walls, rooms = {}, {}
   if not divide(x1 + 1, 1, x2 - 1, depth - 2, count, walls, rooms) then return end
 
@@ -566,38 +636,38 @@ local function drawPlan(x1, x2, depth, count, needStairs)
     return grid
   end
 
-  if not needStairs then return finish(base()) end
-  -- The stairs go into a corner, preferably at the back of the house.
-  local corners = {
-    { x2 - 2, depth - 3 }, { x1 + 1, depth - 3 }, { x2 - 2, 1 }, { x1 + 1, 1 },
-  }
-  for _, corner in ipairs(corners) do
-    local x, z = corner[1], corner[2]
-    local ring = { { x, z }, { x + 1, z }, { x + 1, z + 1 }, { x, z + 1 } }
-    for start = 0, 3 do
-      for _, direction in ipairs({ 1, -1 }) do
-        local grid = base()
-        for step = 0, 3 do
-          local cell = ring[(start + direction * step) % 4 + 1]
-          set(grid, cell[1], cell[2], tostring(step))
-        end
-        local result = finish(grid)
-        if result then return result end
-      end
+  if way ~= "stairs" then
+    local grid = base()
+    if way == "elevator" then set(grid, x2 - 1, depth - 2, "A") end
+    return finish(grid)
+  end
+  for _, cells in ipairs(stairPlaces(x1, x2, depth, height)) do
+    local grid = base()
+    local free = true
+    for step = 0, height do
+      local x, z = cells[step][1], cells[step][2]
+      if grid[z][x] ~= "." then free = false end
+      set(grid, x, z, tostring(step))
     end
+    local result = free and finish(grid)
+    if result then return result end
   end
 end
 
 -- What belongs at a place of the plan: "main", "glass", "torch" or nothing.
--- "base" is the y of the storey's lowest block, "level" is 0 to 2 above it.
+-- "base" is the y of the storey's lowest block, "level" the height above it.
 local function kindAt(letter, base, level)
   if letter == "#" then return "main" end
   if letter == "E" then
-    if base == 0 then return level == 2 and "main" or nil end
+    if base == 0 then return level >= 2 and "main" or nil end
     letter = "W"
   end
-  if letter == "W" then return base >= 0 and level == 1 and "glass" or "main" end
-  if letter == "D" then return level == 2 and "main" or nil end
+  if letter == "W" then
+    -- One block of wall stays below and above the window.
+    local open = base >= 0 and level >= 1 and level <= plan.storey - 3
+    return open and "glass" or "main"
+  end
+  if letter == "D" then return level >= 2 and "main" or nil end
   if letter == "T" then return level == 0 and "torch" or nil end
   local step = tonumber(letter)
   if step and step > 0 and base < plan.topBase and level == step - 1 then return "main" end
@@ -606,16 +676,17 @@ end
 -- All blocks of one layer in the order of the plan.
 local function layerCells(y)
   local cells = {}
-  local slab = (y + 1) % STOREY == 0
+  local slab = (y + 1) % plan.storey == 0
   local stairwell = slab and y > plan.bottom and y < plan.top
-  local base = math.floor((y + 1) / STOREY) * STOREY
+  local base = math.floor((y + 1) / plan.storey) * plan.storey
   for z = 0, plan.depth - 1 do
     for x = plan.x1, plan.x2 do
       local letter = plan.grid[z][x]
       local kind
       if slab then
-        local hole = stairwell and (letter == "1" or letter == "2" or letter == "3")
+        local hole = stairwell and (tonumber(letter) or 0) > 0
         kind = not hole and "main" or nil
+        if letter == "A" and y < plan.top then kind = "elevator" end
       else
         kind = kindAt(letter, base, y - base)
       end
@@ -691,22 +762,26 @@ end
 -- Calculates the whole house from the options. The result is always the same,
 -- so only the options and the progress have to be saved.
 local function makePlan(options)
-  local width, depth = options.width, options.depth
+  local width, depth, height = options.width, options.depth, options.height or 3
+  local storey = height + 1
   local x1 = -math.floor((width - 1) / 2)
   local x2 = x1 + width - 1
   local grid
   local rooms = math.min(options.rooms, math.floor(width * depth / 9) + 1)
-  local needStairs = options.cellar or options.floors > 1
+  local way
+  if options.cellar or options.floors > 1 then way = options.lift and "elevator" or "stairs" end
   while true do
-    grid = drawPlan(x1, x2, depth, rooms, needStairs)
+    grid = drawPlan(x1, x2, depth, height, rooms, way)
     if grid or rooms == 1 then break end
     rooms = rooms - 1
   end
+  if not grid then error(t("no_stairs"), 0) end
   plan = {
     width = width, depth = depth, x1 = x1, x2 = x2, grid = grid, rooms = rooms,
-    bottom = options.cellar and -STOREY - 1 or -1,
-    top = options.floors * STOREY - 1,
-    topBase = (options.floors - 1) * STOREY,
+    storey = storey,
+    bottom = options.cellar and -storey - 1 or -1,
+    top = options.floors * storey - 1,
+    topBase = (options.floors - 1) * storey,
     layers = {},
   }
   plan.passes = digPasses(options.clear)
@@ -714,9 +789,8 @@ local function makePlan(options)
   for y = plan.bottom, plan.top do
     local cells, slab = layerCells(y)
     cells = sortCells(cells, slab, x, z)
-    local layer = { y = y, cells = cells, main = 0, glass = 0, torch = 0, moves = 1 }
+    local layer = { y = y, cells = cells, moves = 1 }
     for _, cell in ipairs(cells) do
-      layer[cell.kind] = layer[cell.kind] + 1
       layer.moves = layer.moves + math.abs(cell.x - x) + math.abs(cell.z - z)
       x, z = cell.x, cell.z
     end
@@ -725,26 +799,49 @@ local function makePlan(options)
   end
 end
 
+-- The blocks of the outer wall, once around the house.
+local function outerRing()
+  local ring = {}
+  local function add(x, z) ring[#ring + 1] = { x = x, z = z, kind = "main" } end
+  for z = 0, plan.depth - 1 do add(plan.x1, z) end
+  for x = plan.x1 + 1, plan.x2 do add(x, plan.depth - 1) end
+  for z = plan.depth - 2, 0, -1 do add(plan.x2, z) end
+  for x = plan.x2 - 1, plan.x1 + 1, -1 do add(x, 0) end
+  return ring
+end
+
+local function isOuter(x, z)
+  return x == plan.x1 or x == plan.x2 or z == 0 or z == plan.depth - 1
+end
+
+-- Number of layers below the front door, including the lowest floor.
+local function cellarLayers() return -plan.bottom end
+
+-- Is block k of layer i already there? A flooded cellar gets its lowest floor and
+-- its outer walls (phase "seal") before everything else.
+local function isDone(i, layer, k, cell)
+  if job.phase == "dig" then return false end
+  if job.phase == "build" then
+    if i < job.step or (i == job.step and k < job.index) then return true end
+    return job.drained and layer.y < 0 and (i == 1 or isOuter(cell.x, cell.z))
+  end
+  local sealing = job.phase == "seal"
+  if i == 1 then return not sealing or job.step > 1 or k < job.index end
+  return layer.y < 0 and isOuter(cell.x, cell.z) and (not sealing or i < job.step)
+end
+
 -- What still has to be placed, and the fuel for it with some reserve.
 local function remaining()
-  local left = { main = 0, glass = 0, torch = 0, fuel = 0 }
-  local layerNumber = job.phase == "build" and job.step or 1
-  local index = job.phase == "build" and job.index or 1
-  for i = layerNumber, #plan.layers do
-    local layer = plan.layers[i]
-    left.fuel = left.fuel + layer.moves
-    if i == layerNumber and index > 1 then
-      for k = index, #layer.cells do
-        local kind = layer.cells[k].kind
-        left[kind] = left[kind] + 1
-      end
-    else
-      for _, kind in ipairs({ "main", "glass", "torch" }) do left[kind] = left[kind] + layer[kind] end
+  local left = { main = 0, glass = 0, torch = 0, elevator = 0, fuel = 0 }
+  for i, layer in ipairs(plan.layers) do
+    for k, cell in ipairs(layer.cells) do
+      if not isDone(i, layer, k, cell) then left[cell.kind] = left[cell.kind] + 1 end
     end
+    if job.phase ~= "build" or i >= job.step then left.fuel = left.fuel + layer.moves end
   end
-  if job.phase == "dig" then
-    left.fuel = left.fuel + (#plan.passes - job.step + 1) * plan.width * plan.depth
-  end
+  local area = plan.width * plan.depth
+  if job.phase == "dig" then left.fuel = left.fuel + (#plan.passes - job.step + 1) * area end
+  if job.flooded and job.phase ~= "build" then left.fuel = left.fuel + 3 * area * cellarLayers() end
   local trip = 2 * (plan.width + plan.depth + plan.top - plan.bottom)
   local trips = 3 + math.ceil((left.main + left.glass) / 640)
   left.fuel = math.ceil(left.fuel * 1.1) + trip * trips + 100
@@ -999,7 +1096,9 @@ local function kindOf(name, readDetail)
   if job and name == job.main then return "main" end
   if not kinds[name] then
     local item = readDetail() or { name = name }
-    if matches(item, config.torches) then
+    if matches(item, config.elevator_blocks) then
+      kinds[name] = "elevator"
+    elseif matches(item, config.torches) then
       kinds[name] = "torch"
     elseif matches(item, config.fuels) then
       kinds[name] = "fuel"
@@ -1036,8 +1135,21 @@ local function countKind(kind)
   return total
 end
 
--- Throws away dug out earth and stone, but never into an inventory. While digging,
--- one stack stays in the turtle to fill up water and lava.
+-- Earth or stone to fill up water and lava with. Sand would sink.
+local function isFiller(slot)
+  local kind, item = slotKind(slot)
+  return kind == "trash" and not matches(item, FALLING)
+end
+
+local function findFiller()
+  for slot = 1, 16 do
+    if isFiller(slot) then return slot end
+  end
+  return findKind("main") or findKind("block")
+end
+
+-- Throws away dug out earth and stone, but never into an inventory. As long as
+-- water may have to be filled up, enough for one layer stays in the turtle.
 local function dropTrash()
   local drop
   if not peripheral.hasType("front", "inventory") then
@@ -1047,9 +1159,16 @@ local function dropTrash()
   else
     return
   end
-  local spare = job.phase == "dig" and not job.dug and findKind("trash")
+  compact()
+  local spare = 0
+  if job.phase == "dig" and not job.dug then spare = 1 end
+  if job.cellar and (spare == 1 or job.flooded and job.phase ~= "build") then
+    spare = math.min(6, math.ceil((plan.width - 2) * (plan.depth - 2) / 64))
+  end
   for slot = 1, 16 do
-    if slot ~= spare and slotKind(slot) == "trash" then
+    if spare > 0 and isFiller(slot) then
+      spare = spare - 1
+    elseif slotKind(slot) == "trash" then
       turtle.select(slot)
       drop()
     end
@@ -1262,6 +1381,7 @@ local function travelHeight()
     local pass = plan.passes[job.step]
     return pass.first and pass.y or math.max(pass.y + 2, 1)
   end
+  if job.phase ~= "build" then return 1 end
   return math.max(plan.layers[job.step].y + 1, 1)
 end
 
@@ -1321,16 +1441,22 @@ function travel(x, y, z)
   end
 end
 
--- Removes the block on one side. Water and lava are pushed out with a block.
+-- Removes the block on one side. Water and lava are pushed out with a block. In the
+-- cellar more would flow in while digging, so there it is only noted for later.
 local function clearBlock(side)
   local s = SIDES[side]
   local waiting, fails = false, 0
+  local y = nextPosition(pos, side).y
   while true do
     local hasBlock, block = s.inspect()
     if not hasBlock then return end
     if matches(block, LIQUIDS) then
       job.wet = true
-      local slot = findKind("trash") or findKind("main") or findKind("block")
+      if job.phase == "dig" and y < 0 and job.cellar then
+        job.flooded = true
+        return
+      end
+      local slot = findFiller()
       if not slot then return end
       turtle.select(slot)
       if s.place() then s.dig() end
@@ -1392,21 +1518,29 @@ local function text(key)
   return function() return t(key) end
 end
 
-local KEEP_WHILE_BUILDING = { main = true, glass = true, torch = true }
+-- What stays in the turtle at the chest, for each phase.
+local KEEP = {
+  dig = { trash = true },
+  seal = { main = true, elevator = true, trash = true },
+  drain = { main = true, elevator = true, trash = true },
+  build = { main = true, elevator = true, glass = true, torch = true },
+}
 
-local KEEP_WHILE_DIGGING = { trash = true }
-
--- Loads glass, torches and building blocks for the next part of the house.
+-- Loads elevators, glass, torches and building blocks for the next part of the house.
 local function loadMaterial()
   local left = remaining()
-  takeKind("glass", math.min(left.glass, 128))
-  takeKind("torch", math.min(left.torch, 64))
-  job.glassInChest = left.glass > 0 and countInChest("glass") or 0
-  job.torchesInChest = left.torch > 0 and countInChest("torch") or 0
+  waitFor(function() return t("wait_elevators", left.elevator - countKind("elevator")) end, function()
+    takeKind("elevator", left.elevator)
+    return countKind("elevator") >= left.elevator
+  end)
+  if job.phase == "build" then
+    takeKind("glass", math.min(left.glass, 128))
+    takeKind("torch", math.min(left.torch, 64))
+    job.glassInChest = left.glass > 0 and countInChest("glass") or 0
+    job.torchesInChest = left.torch > 0 and countInChest("torch") or 0
+  end
 
-  -- Windows without glass are closed with building blocks.
-  local glass = countKind("glass") + job.glassInChest
-  local needed = left.main + math.max(0, left.glass - glass)
+  local needed = left.main
   if needed == 0 then return end
   local before
   waitFor(function() return t("wait_material", job.main, needed) end, function()
@@ -1430,8 +1564,8 @@ local function serviceAtChest()
   waitFor(text("wait_chest"), function()
     return peripheral.hasType("front", "inventory")
   end)
-  local building = job.phase == "build"
-  local keep = building and KEEP_WHILE_BUILDING or KEEP_WHILE_DIGGING
+  local building = job.phase ~= "dig"
+  local keep = KEEP[job.phase]
   unload(keep)
   local minimum = 2 * distanceHome() + 200
   waitFor(text("wait_fuel"), function()
@@ -1480,41 +1614,38 @@ end
 -- Is the wanted block already there, for example after a restart?
 local function isBuilt(kind, block)
   if kind == "torch" then return block.name:find("torch") ~= nil end
-  return block.name == job.main or (kind == "glass" and matches(block, config.glass))
+  if kind == "glass" then return matches(block, config.glass) end
+  if kind == "elevator" then return matches(block, config.elevator_blocks) end
+  return block.name == job.main
 end
 
 -- Finds the item for a block. May drive to the chest. Returns nil to skip.
 local function slotFor(kind)
-  if kind == "torch" then
-    local slot = findKind("torch")
-    if not slot and job.torchesInChest > 0 then
+  local slot = findKind(kind)
+  if kind == "glass" or kind == "torch" then
+    local inChest = kind == "glass" and job.glassInChest or job.torchesInChest
+    if not slot and (inChest or 0) > 0 then
       serviceTrip(t("get_material"))
-      slot = findKind("torch")
+      slot = findKind(kind)
     end
     return slot
   end
-  if kind == "glass" then
-    local slot = findKind("glass")
-    if not slot and job.glassInChest > 0 then
-      serviceTrip(t("get_material"))
-      slot = findKind("glass")
-    end
-    if slot then return slot end
-  end
-  local slot = findKind("main")
   while not slot do
     serviceTrip(t("get_material"))
-    slot = findKind("main")
+    slot = findKind(kind)
   end
   return slot
 end
 
--- Places one block below the turtle.
+-- Places one block below the turtle. Without glass or torches the place stays empty.
 local function placeBlock(kind)
   local hasBlock, block = turtle.inspectDown()
   if hasBlock and isBuilt(kind, block) then return end
   if hasBlock and matches(block, LIQUIDS) then
     job.wet = true
+    if job.phase == "build" and job.cellar and pos.y - 1 < 0 and pos.y - 1 > plan.bottom then
+      job.flooded = true
+    end
   elseif hasBlock then
     clearBlock("down")
   end
@@ -1570,18 +1701,79 @@ local function digHouse()
   end
 end
 
+-- Seals a flooded cellar: lowest floor and outer walls from bottom to top. The
+-- blocks push the water out of their place, and nothing more can flow in.
+local function sealCellar()
+  local ring = outerRing()
+  while job.step <= cellarLayers() do
+    say("sealing", job.step, cellarLayers())
+    local cells = job.step == 1 and plan.layers[1].cells or ring
+    while job.index <= #cells do
+      local cell = cells[job.index]
+      goToPlace(cell.x, plan.bottom + job.step, cell.z)
+      checkpoint()
+      placeBlock(cell.kind)
+      job.index = job.index + 1
+    end
+    job.step, job.index = job.step + 1, 1
+  end
+end
+
+-- Removes the water inside the sealed cellar from top to bottom. First the whole
+-- layer is filled up, dry gaps as well, and only then dug out again. Otherwise the
+-- rest of the water would flow back at once. Layers without water are left alone.
+local function drainCellar()
+  local inside = {}
+  for _, place in ipairs(snake(plan.x1, 0)) do
+    if not isOuter(place.x, place.z) then inside[#inside + 1] = place end
+  end
+  local count = cellarLayers() - 1
+  while job.step <= count do
+    say("draining", job.step, count)
+    while job.index <= 2 * #inside do
+      local filling = job.index <= #inside
+      if not filling and not job.filled then break end
+      local place = inside[filling and job.index or 2 * #inside + 1 - job.index]
+      goToPlace(place.x, 1 - job.step, place.z)
+      checkpoint()
+      if filling then
+        local hasBlock, block = turtle.inspectDown()
+        local wet = hasBlock and matches(block, LIQUIDS)
+        if wet and not job.filled then
+          -- First water in this layer: begin again and close the dry gaps too.
+          job.filled = true
+          job.index = 0
+        elseif wet or (job.filled and not hasBlock) then
+          while not findFiller() do serviceTrip(t("get_material")) end
+          turtle.select(findFiller())
+          turtle.placeDown()
+        end
+      else
+        clearBlock("down")
+      end
+      job.index = job.index + 1
+    end
+    job.step, job.index, job.filled = job.step + 1, 1, nil
+  end
+end
+
+-- Builds layer by layer. In a sealed cellar the turtle has to stay between the outer
+-- walls, they are already higher than the turtle. Returns false if the cellar turns out to be flooded.
 local function buildHouse()
   while true do
     local layer = plan.layers[job.step]
     say("building", job.step, #plan.layers)
     while job.index <= #layer.cells do
       local cell = layer.cells[job.index]
-      goToPlace(cell.x, layer.y + 1, cell.z)
-      checkpoint()
-      placeBlock(cell.kind)
+      if not (job.drained and layer.y < 0 and isOuter(cell.x, cell.z)) then
+        goToPlace(cell.x, layer.y + 1, cell.z)
+        checkpoint()
+        placeBlock(cell.kind)
+        if job.flooded and not job.drained then return false end
+      end
       job.index = job.index + 1
     end
-    if job.step == #plan.layers then return end
+    if job.step == #plan.layers then return true end
     job.step, job.index = job.step + 1, 1
   end
 end
@@ -1598,35 +1790,51 @@ local function isRealBlock(name)
   return hasBlock and block.name == name
 end
 
--- The most common block in the chest, or the one from the options.
-local function chooseMaterial()
+-- The most common block in the chest, or the one from the options. With "test"
+-- the turtle places it once to be sure that it is a block.
+local function chooseMaterial(test)
   if job.material ~= "" then return job.material end
   for _, item in ipairs(readChest()) do
     if (item.kind == "block" or item.kind == "trash")
-      and not matches({ name = item.name }, config.not_building) and isRealBlock(item.name) then
+      and not matches({ name = item.name }, config.not_building)
+      and (not test or isRealBlock(item.name)) then
       return item.name
     end
   end
 end
 
--- Chooses the material and compares the chest with what the house needs.
+-- Compares the chest and the turtle with what the house needs.
+-- Returns true if something is missing.
+local function showStock()
+  if job.main then say("material", job.main) else say("no_material") end
+  local need = remaining()
+  local level = turtle.getFuelLevel()
+  if level == "unlimited" then level = need.fuel end
+  local function stock(kind) return countInChest(kind) + countKind(kind) end
+  local blocks, glass, torches, coal = stock("main"), stock("glass"), stock("torch"), stock("fuel")
+  say("stock", blocks, glass, torches, coal)
+  local function lack(needed, have) return math.max(0, needed - have) end
+  local a, b, c = lack(need.main, blocks), lack(need.glass, glass), lack(need.torch, torches)
+  local d = lack(math.ceil(lack(need.fuel, level) / 80), coal)
+  if a + b + c + d == 0 then
+    say("nothing_missing")
+    return false
+  end
+  say("missing", a, b, c, d)
+  return true
+end
+
+-- Chooses the material before the work begins.
 local function prepare()
   unload()
   local main
   waitFor(text("wait_choice"), function()
-    main = chooseMaterial()
+    main = chooseMaterial(true)
     return main ~= nil
   end)
   job.main = main
   unload()
-  say("material", main)
-  local need = remaining()
-  local function stock(kind) return countInChest(kind) + countKind(kind) end
-  local blocks, glass, torches = stock("main"), stock("glass"), stock("torch")
-  say("stock", blocks, glass, torches)
-  local missing = need.main + math.max(0, need.glass - glass) - blocks
-  if missing > 0 then say("missing", missing) end
-  if glass < need.glass or torches < need.torch then say("missing_extras") end
+  if showStock() then say("starts_anyway") end
 end
 
 local function work()
@@ -1641,12 +1849,25 @@ local function work()
     end
     dropTrash()
     goHome(travel)
-    unload()
-    job.phase, job.step, job.index = "build", 1, 1
+    job.phase, job.step, job.index = job.flooded and "seal" or "build", 1, 1
     saveState()
   end
   serviceAtChest()
-  buildHouse()
+  while true do
+    if job.phase == "seal" then
+      sealCellar()
+      job.phase, job.step, job.index = "drain", 1, 1
+    end
+    if job.phase == "drain" then
+      drainCellar()
+      job.phase, job.step, job.index, job.drained = "build", 2, 1, true
+      dropTrash()
+      target = { x = pos.x, y = pos.y, z = pos.z }
+      serviceTrip(t("get_material"))
+    end
+    if buildHouse() then break end
+    job.phase, job.step, job.index = "seal", 1, 1
+  end
   goHome(travel)
 end
 
@@ -1817,6 +2038,7 @@ local function readOptions(arguments)
     if setting.min then
       local n = tonumber(options[key])
       if not n or n < setting.min or n % 1 ~= 0 then error(t("bad_number", key, setting.min), 0) end
+      if setting.max and n > setting.max then error(t("bad_maximum", key, setting.max), 0) end
       options[key] = n
     end
   end
@@ -1826,16 +2048,30 @@ local function readOptions(arguments)
   return options
 end
 
+-- Uses elevators if the chest in front of the turtle has one for every storey.
+local function chooseElevators()
+  local storeys = job.floors + (job.cellar and 1 or 0)
+  if not job.elevators or storeys < 2 then return end
+  local have = countInChest("elevator") + countKind("elevator")
+  job.lift = have >= storeys
+  if job.lift then
+    say("elevators", storeys)
+  elseif have > 0 then
+    say("few_elevators", have, storeys)
+  end
+end
+
 -- Creates job and plan and shows what is needed.
 local function newJob(arguments)
   job = readOptions(arguments)
+  chooseElevators()
   makePlan(job)
   if plan.rooms < job.rooms then say("fewer_rooms", plan.rooms) end
   job.phase = #plan.passes > 0 and "dig" or "build"
   job.step, job.index = 1, 1
-  say("house", job.width, job.depth, job.floors, t(job.cellar and "yes" or "no"), plan.rooms)
+  say("house", job.width, job.depth, job.floors, job.height, t(job.cellar and "yes" or "no"), plan.rooms)
   local need = remaining()
-  say("needs", need.main, need.main / 64, need.glass, need.torch, need.fuel)
+  say("needs", need.main, need.main / 64, need.glass, need.torch, math.ceil(need.fuel / 80))
 end
 
 local function start(arguments)
@@ -1843,18 +2079,33 @@ local function start(arguments)
     say("job_exists")
     return
   end
-  newJob(arguments)
-  say("press_q")
+  readOptions(arguments)
   if not findChest() then
     say("no_chest_found")
     return
   end
+  newJob(arguments)
+  say("press_q")
   runJob()
+end
+
+-- Shows what the house needs and what is missing. Only turns to find the chest.
+local function check(arguments)
+  readOptions(arguments)
+  local hasChest = findChest()
+  newJob(arguments)
+  if not hasChest then
+    say("check_no_chest")
+    return
+  end
+  job.main = chooseMaterial(false)
+  showStock()
 end
 
 -- Shows the floor plan. The front door is at the bottom, like the turtle sees it.
 local function showMap(arguments)
   job = readOptions(arguments)
+  chooseElevators()
   makePlan(job)
   for z = plan.depth - 1, 0, -1 do
     local row = {}
@@ -1892,8 +2143,8 @@ local arguments = { ... }
 local command = table.remove(arguments, 1)
 if command == "start" then
   start(arguments)
-elseif command == "plan" then
-  newJob(arguments)
+elseif command == "check" then
+  check(arguments)
 elseif command == "map" then
   showMap(arguments)
 elseif command == "resume" then
