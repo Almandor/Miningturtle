@@ -1,11 +1,12 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.7: main tunnel, side tunnels, ore veins, torches, trips to the chest,
---              resume after a restart, sealing of lava and water, shaft down
+-- Version 0.8: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+--              resume after a restart, sealing of lava and water, shaft down,
+--              radio contact with remote.lua on a pocket computer
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.7"
+local VERSION = "0.8"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
 local STARTUP_FILE = "startup/miner_resume.lua"
@@ -187,6 +188,47 @@ local config, configNews, configBackup = loadConfig()
 ----------------------------------------------------------------------
 
 local TEXTS = {
+  radio_on = {
+    en = "Radio: on, this is %s",
+    de = "Funk: an, ich bin %s",
+  },
+  radio_off = {
+    en = "Radio: off, no wireless modem",
+    de = "Funk: aus, kein Funkmodem",
+  },
+  radio_no_room = {
+    en = "Both sides of the turtle are in use, no room for the modem.",
+    de = "Beide Seiten der Turtle sind belegt, kein Platz fuer das Modem.",
+  },
+  radio_stays_on = {
+    en = "Radio stays on. Any key ends the program.",
+    de = "Funk bleibt an. Beliebige Taste beendet das Programm.",
+  },
+  called_back = {
+    en = "called back by radio",
+    de = "per Funk gerufen",
+  },
+  parked = {
+    en = "Waiting at the chest. Continue by radio or with: miner resume",
+    de = "Warte an der Kiste. Weiter per Funk oder mit: miner resume",
+  },
+  continuing = {
+    en = "Continuing by radio...",
+    de = "Mache weiter (per Funk)...",
+  },
+  at_parked = { en = "Waiting at the chest", de = "Wartet an der Kiste" },
+  at_done = { en = "Done, at the chest", de = "Fertig, an der Kiste" },
+  at_stopped = { en = "Stopped, at the chest", de = "Beendet, an der Kiste" },
+  at_lost = { en = "Lost, needs you", de = "Findet nicht heim" },
+  at_error = { en = "Program error", de = "Programmfehler" },
+  at_home = { en = "Driving to the chest", de = "Faehrt zur Kiste" },
+  at_called = { en = "Called, coming soon", de = "Gerufen, kommt gleich" },
+  at_chest = { en = "Loading at the chest", de = "Laedt an der Kiste" },
+  at_out = { en = "Driving to work", de = "Faehrt zur Arbeit" },
+  at_shaft = { en = "Digging the shaft", de = "Graebt den Schacht" },
+  at_main = { en = "Main tunnel %d/%d", de = "Haupttunnel %d/%d" },
+  at_left = { en = "Left tunnel %d/%d at %d/%d", de = "Links %d/%d bei %d/%d" },
+  at_right = { en = "Right tunnel %d/%d at %d/%d", de = "Rechts %d/%d bei %d/%d" },
   needs_stone = { en = "out of stone", de = "Stein ist alle" },
   wait_stone = {
     en = "No stone left to close off water or lava. Please put cobblestone into the chest.",
@@ -517,6 +559,12 @@ local otherGuesses = {}      -- after a restart: other possible positions and tr
 local function homeHeight() return job and job.depth or 0 end
 local function chestDirection() return job and job.chestDir or 2 end
 
+local stopRequested = false  -- true: drive to the chest and stop working
+local quitRequested = false  -- true: Q was pressed, the program ends there
+local phase                  -- "parked", "done", "stopped", "lost", "error", nil = working
+local trip                   -- "home", "chest" or "out" while not digging
+local problem                -- what the turtle is waiting for right now
+
 local function copyPosition(p)
   return { x = p.x, y = p.y, z = p.z, dir = p.dir }
 end
@@ -529,7 +577,9 @@ end
 
 -- Writes position and progress to disk. "action" is the turn or move that is
 -- about to happen, so a restart in the middle of it can be sorted out.
+local lastAction
 local function saveState(action)
+  lastAction = action
   if not saving then return end
   local text = textutils.serialize({
     pos = pos, trail = trail, job = job, action = action,
@@ -606,6 +656,7 @@ local function tryMove(side)
     local moved, moveErr = s.move()
     if moved then
       pos = nextPosition(pos, side)
+      problem = nil
       -- Other guesses follow along, their trail leads back to where they began.
       for _, guess in ipairs(otherGuesses) do
         guess.trail[#guess.trail + 1] = copyPosition(guess.pos)
@@ -637,12 +688,14 @@ local function tryMove(side)
       -- A player or mob is in the way: wait, never attack.
       if not waiting then
         say("someone_in_way")
+        problem = t("someone_in_way")
         waiting = true
       end
       sleep(0.5)
     elseif tostring(moveErr):find("loaded") then
       if not waiting then
         say("wait_chunk")
+        problem = t("wait_chunk")
         waiting = true
       end
       sleep(5)
@@ -1026,7 +1079,6 @@ end
 -- job.flight, normally y=2, which is above the player's head.
 
 local STOP = {}              -- error value for a clean stop
-local stopRequested = false
 
 -- Like goTo, but waits instead of giving up. Only for paths already dug.
 local function travel(x, y, z)
@@ -1036,6 +1088,7 @@ local function travel(x, y, z)
     if err == NO_FUEL then refuelFromInventory(800) end
     if turtle.getFuelLevel() == 0 or err ~= NO_FUEL then
       say("path_blocked", err)
+      problem = t("path_blocked", err)
       sleep(5)
     end
   end
@@ -1054,18 +1107,21 @@ local function estimateFuel()
   return math.ceil((main + sides) * 1.2) + 6 * (job.length + homeHeight()) + 300
 end
 
--- Repeats "check" until it succeeds. Gives up when Q was pressed.
+-- Repeats "check" until it succeeds. Gives up when the turtle has to stop.
 local function waitFor(message, check)
   local shown = false
   while not check() do
-    if stopRequested then return end
+    if stopRequested then problem = nil return end
     if not shown then print(message) shown = true end
+    problem = message
     sleep(5)
   end
+  problem = nil
 end
 
 -- Unloads, refuels and fetches torches. "distance" is the way to the work.
 local function serviceAtChest(distance)
+  trip = "chest"
   face(chestDirection())
   waitFor(t("wait_chest"), function()
     return peripheral.hasType("front", "inventory")
@@ -1108,6 +1164,7 @@ end
 -- way, so it always matches the real position. Returns false if "go" fails.
 local function goHome(go)
   go = go or travel
+  trip = "home"
   while #trail > 0 do
     local p = trail[#trail]
     if not go(p.x, p.y, p.z) then return false end
@@ -1165,6 +1222,7 @@ end
 -- Drives from the chest into column (x, z), arriving on y=1. In the column of the
 -- shaft another height can be given.
 local function goToColumn(x, z, y)
+  trip = "out"
   leaveHome()
   if x == 0 and z == 0 then return travel(0, y or 1, 0) end
   local px, pz = previousColumn(x, z)
@@ -1214,7 +1272,8 @@ end
 
 -- Called on every block.
 local function checkpoint()
-  if stopRequested then serviceTrip(t("stopped")) end
+  trip = nil
+  if stopRequested then serviceTrip(t(quitRequested and "stopped" or "called_back")) end
   if emptySlots() <= 1 then
     dropTrash()
     if emptySlots() <= 1 then serviceTrip(t("inventory_full")) end
@@ -1627,7 +1686,7 @@ local function enableAutostart()
     return
   end
   fs.makeDir("startup")
-  writeFile(STARTUP_FILE, ("shell.run(%q, \"resume\")\n"):format("/" .. shell.getRunningProgram()))
+  writeFile(STARTUP_FILE, ("shell.run(%q, \"resume\", \"auto\")\n"):format("/" .. shell.getRunningProgram()))
 end
 
 local function disableAutostart()
@@ -1673,6 +1732,7 @@ local function recover(state)
   end
   while turtle.getFuelLevel() == 0 and not refuelFromInventory(400) do
     say("no_fuel_here")
+    problem = t("no_fuel_here")
     sleep(10)
   end
 
@@ -1704,14 +1764,127 @@ local function recover(state)
   return false
 end
 
-local function listenForStop()
+----------------------------------------------------------------------
+-- Radio
+----------------------------------------------------------------------
+-- The turtle sends its status every few seconds and listens for commands from
+-- remote.lua. The same protocol is described there.
+
+local PROTOCOL = "miner_radio"
+local COMMAND_CHANNEL = 4271   -- remote -> turtle
+local STATUS_CHANNEL = 4272    -- turtle -> remote
+local STATUS_SECONDS = 2
+local MODEMS = { "computercraft:wireless_modem_advanced", "computercraft:wireless_modem_normal" }
+
+local modem
+
+local function findModem()
+  modem = peripheral.find("modem", function(_, m) return m.isWireless() end)
+  if modem then modem.open(COMMAND_CHANNEL) end
+  return modem
+end
+
+local function radioName()
+  return os.getComputerLabel() or ("Turtle " .. os.getComputerID())
+end
+
+-- Finds the modem. If there is none yet but one lies in the turtle, it is
+-- equipped on the side that does not hold the pickaxe.
+local function setUpRadio()
+  if not findModem() then
+    local slot
+    for _, name in ipairs(MODEMS) do slot = slot or findItem(name) end
+    if slot then
+      turtle.select(slot)
+      -- Only one modem in the slot, so that a swapped tool ends up right there.
+      local count, empty = turtle.getItemCount(slot), findEmptySlot()
+      if count > 1 and empty then turtle.transferTo(empty, count - 1) end
+      for _, equip in ipairs({ turtle.equipRight, turtle.equipLeft }) do
+        if equip() then
+          if turtle.getItemCount(slot) == 0 then break end
+          equip()              -- that was the tool, swap it back
+        end
+      end
+      turtle.select(1)
+      sleep(0.5)               -- the modem needs a moment to show up
+      if not findModem() then say("radio_no_room") end
+    end
+  end
+  if modem then say("radio_on", radioName()) else say("radio_off") end
+end
+
+local function activity()
+  if phase then return t("at_" .. phase) end
+  if trip == "home" then return t("at_home") end
+  if stopRequested then return t("at_called") end
+  if trip then return t("at_" .. trip) end
+  if job.stage == "shaft" then return t("at_shaft") end
+  if job.stage == "column" then return t("at_main", math.min(job.z, job.length), job.length) end
+  return t("at_" .. job.stage, math.min(job.i, job.sideLength), job.sideLength, job.z, job.length)
+end
+
+local function sendStatus()
+  if not job or not (modem or findModem()) then return end
+  local status = {
+    protocol = PROTOCOL, kind = "status",
+    id = os.getComputerID(), name = radioName(), language = config.language,
+    phase = phase or "working", called = job.parked == true,
+    activity = activity(), problem = problem,
+    fuel = turtle.getFuelLevel(), ores = job.ores,
+  }
+  if phase ~= "lost" then
+    -- Seen from the chest along the main tunnel.
+    status.ahead, status.right, status.up = pos.z, pos.x, pos.y - homeHeight()
+  end
+  -- Fails if the modem was removed. Then the next call looks for one again.
+  if not pcall(modem.transmit, STATUS_CHANNEL, COMMAND_CHANNEL, status) then modem = nil end
+end
+
+local function handleCommand(message)
+  if type(message) ~= "table" or message.protocol ~= PROTOCOL or message.kind ~= "command"
+    or message.to ~= os.getComputerID() or not job then return end
+  if message.command == "home" and not phase and not stopRequested then
+    -- job.parked is saved, so the call also holds after a restart.
+    job.parked, stopRequested = true, true
+    saveState(lastAction)      -- a move or turn may be going on right now
+  elseif message.command == "continue" and job.parked and not quitRequested
+    and (not phase or phase == "parked") then
+    job.parked, stopRequested = nil, false
+    saveState(lastAction)
+    say("continuing")
+  end
+  sendStatus()
+end
+
+-- Handles keys and radio next to the work. While the turtle only waits (phase is
+-- set) it returns on any key, or when a parked turtle has to continue.
+local function listen()
+  sendStatus()
+  local timer = os.startTimer(STATUS_SECONDS)
   while true do
-    local _, key = os.pullEvent("key")
-    if key == keys.q and not stopRequested then
-      stopRequested = true
+    local event, p1, _, _, message = os.pullEvent()
+    if event == "timer" and p1 == timer then
+      sendStatus()
+      timer = os.startTimer(STATUS_SECONDS)
+    elseif event == "modem_message" then
+      handleCommand(message)
+      if phase == "parked" and not job.parked then return end
+    elseif event == "key" and phase then
+      if p1 == keys.q then sleep(0.1) end   -- keeps the "q" off the command line
+      return
+    elseif event == "key" and p1 == keys.q and not quitRequested then
+      stopRequested, quitRequested = true, true
       say("stopping")
     end
   end
+end
+
+-- Stays reachable by radio after the work until a key is pressed.
+local function beacon(newPhase)
+  phase, trip, problem = newPhase, nil, nil
+  if not (modem or findModem()) then return end
+  say("radio_stays_on")
+  listen()
 end
 
 local function wholeNumber(value, name, min)
@@ -1722,28 +1895,62 @@ local function wholeNumber(value, name, min)
   return n
 end
 
--- Runs the job from the chest until it is done or Q is pressed.
+-- Works until the job is done or the turtle has to stop, then unloads.
+-- Returns true if the job is done.
+local function work()
+  local finished = false
+  parallel.waitForAny(function()
+    if not stopRequested then
+      local ok, err = pcall(mine)
+      if not ok and err ~= STOP then
+        phase, problem = "error", tostring(err)
+        sendStatus()
+        error(err, 0)
+      end
+      finished = ok
+    end
+    trip = "chest"
+    closeShaft()
+    if not unload() then say("rest_stays") end
+  end, listen)
+  saveState()
+  return finished
+end
+
+-- Runs the job from the chest until it is done or Q is pressed. When called back
+-- by radio, the turtle waits at the chest until it is told to continue.
 local function runJob()
-  local stopped = false
   saving = true
   saveState()
   enableAutostart()
-  parallel.waitForAny(function()
-    local ok, err = pcall(mine)
-    if not ok and err ~= STOP then error(err, 0) end
-    stopped = not ok
-  end, listenForStop)
-  closeShaft()
-  if not unload() then say("rest_stays") end
-  saveState()
+  local finished
+  while true do
+    finished = work()
+    if finished or quitRequested then break end
+    if job.parked then
+      say("parked")
+      beacon("parked")
+      if job.parked then break end
+      phase = nil
+    end
+    wet = false
+  end
   disableAutostart()
-  if stopped then
-    say("resume_hint")
-  else
+  if finished then
     saving = false
     deleteState()
+  else
+    job.parked = nil
+    saveState()
+    say("resume_hint")
   end
   say("done", job.ores, job.torches, tostring(turtle.getFuelLevel()))
+  if finished then
+    beacon("done")
+  else
+    phase, trip = "stopped", nil
+    sendStatus()
+  end
 end
 
 local DIRECTIONS = {
@@ -1778,6 +1985,7 @@ local function start(length, sideLength, depth, direction)
   say("start_main", VERSION, new.length, new.height)
   say("start_side", new.sideLength, new.sideHeight)
   say("press_q")
+  setUpRadio()
   local turns = findChest()
   if not turns then
     say("no_chest_found")
@@ -1791,7 +1999,17 @@ local function start(length, sideLength, depth, direction)
   runJob()
 end
 
-local function resume()
+-- The turtle does not know the way home. It stays reachable, so that the remote
+-- shows how far away it is, also after another restart.
+local function waitForHelp()
+  say("lost")
+  enableAutostart()
+  beacon("lost")
+  disableAutostart()
+end
+
+-- "auto" is set when the startup file runs this after a restart.
+local function resume(auto)
   local state = loadState()
   if not state then
     disableAutostart()
@@ -1800,16 +2018,19 @@ local function resume()
   end
   say("resuming", VERSION)
   say("press_q")
+  setUpRadio()
+  if auto and state.job.lost then
+    job = state.job
+    return waitForHelp()
+  end
+  if not auto then state.job.parked = nil end
+  if state.job.parked then stopRequested = true end
   local found
-  parallel.waitForAny(function() found = recover(state) end, listenForStop)
+  parallel.waitForAny(function() found = recover(state) end, listen)
   trail = {}
   saving = true
   saveState()
-  if not found then
-    disableAutostart()
-    say("lost")
-    return
-  end
+  if not found then return waitForHelp() end
   runJob()
 end
 
@@ -1817,12 +2038,14 @@ end
 
 local command, arg1, arg2, arg3, arg4 = ...
 if command == "test" then
+  setUpRadio()
   selfTest()
 elseif command == "start" then
   start(arg1, arg2, arg3, arg4)
 elseif command == "resume" then
-  resume()
+  resume(arg1 == "auto")
 else
   print("miner " .. VERSION)
+  setUpRadio()
   say("help", CONFIG_FILE)
 end
