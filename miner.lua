@@ -1,12 +1,12 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.9: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+-- Version 0.9.1: main tunnel, side tunnels, ore veins, torches, trips to the chest,
 --              resume after a restart, sealing of lava and water, shaft down,
 --              radio contact with remote.lua on a pocket computer, also to start
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.9"
+local VERSION = "0.9.1"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
 local STARTS_FILE = "miner_starts"   -- the sizes of the last jobs, newest first
@@ -1175,6 +1175,9 @@ local function previousColumn(x, z)
   return 0, math.max(z - 1, 0)
 end
 
+-- Drives up the shaft and closes leaks in its walls, defined further below.
+local climbShaft
+
 -- Drives home with the given function (travel or goTo). The trail shrinks on the
 -- way, so it always matches the real position. Returns false if "go" fails.
 local function goHome(go)
@@ -1192,6 +1195,7 @@ local function goHome(go)
     if (px ~= 0 or pz ~= 0) and not go(0, job.flight, pz) then return false end
     if pz ~= 0 and not go(0, job.flight, 0) then return false end
   end
+  if go == travel then climbShaft() end
   return go(0, homeHeight(), 0)
 end
 
@@ -1620,15 +1624,58 @@ local function digMainColumn(z)
   return true
 end
 
--- Digs the shaft down to the main tunnel and checks its walls. Everything above
--- job.shaftY is already done. Returns false if the way down is blocked.
+local function liquidAbove()
+  local hasBlock, block = turtle.inspectUp()
+  return hasBlock and matches(block, LIQUIDS)
+end
+
+-- Closes lava and water in the walls around the turtle, without looking for ore.
+-- On the way home it must not start another trip to fetch stone.
+local function closeLeaks(goingHome)
+  for _ = 1, 4 do
+    local hasBlock, block = turtle.inspect()
+    if hasBlock and matches(block, LIQUIDS) and (not goingHome or findSealStone()) then
+      seal("forward")
+    end
+    turnRight()
+  end
+end
+
+-- The walls of the shaft are not searched, that takes too long. A leak shows as
+-- liquid running down behind the turtle. It goes back up through the wet blocks,
+-- closes their walls and returns.
+local function drainShaft()
+  if not config.seal_liquids or not liquidAbove() then return end
+  local y, before = pos.y, wet
+  while pos.y < homeHeight() - 2 and liquidAbove() and move("up") do closeLeaks() end
+  while pos.y > y do
+    if not move("down") then travel(0, pos.y - 1, 0) end
+  end
+  wet = before
+end
+
+-- Lava is slower than the turtle, so it is found on a later way home.
+function climbShaft()
+  if not config.seal_liquids then return end
+  local before = wet
+  while pos.y < homeHeight() - 2 do
+    if liquidAbove() and findSealStone() and move("up") then
+      closeLeaks(true)
+    else
+      travel(0, pos.y + 1, 0)
+    end
+  end
+  wet = before
+end
+
+-- Digs the shaft down to the main tunnel. Everything above job.shaftY is already
+-- done. Returns false if the way down is blocked.
 local function digShaft()
   goToColumn(0, 0, job.shaftY)
   while pos.y >= job.height do
     job.shaftY = pos.y
     checkpoint()
-    local dir = pos.dir
-    for i = 0, 3 do probeWall((dir + i) % 4) end
+    drainShaft()
     local ok, err = move("down")
     if not ok then
       say("shaft_blocked", homeHeight() - pos.y, err)
