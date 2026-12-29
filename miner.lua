@@ -1,14 +1,15 @@
 -- miner.lua  Mining turtle for CC: Tweaked (Minecraft 1.21.1)
--- Version 0.8: main tunnel, side tunnels, ore veins, torches, trips to the chest,
+-- Version 0.9: main tunnel, side tunnels, ore veins, torches, trips to the chest,
 --              resume after a restart, sealing of lava and water, shaft down,
---              radio contact with remote.lua on a pocket computer
+--              radio contact with remote.lua on a pocket computer, also to start
 --
 -- In the game: place the turtle directly beside a chest. It finds the chest
 -- itself and always works away from it.
 
-local VERSION = "0.8"
+local VERSION = "0.9"
 local CONFIG_FILE = "miner_config.lua"
 local STATE_FILE = "miner_state"
+local STARTS_FILE = "miner_starts"   -- the sizes of the last jobs, newest first
 local STARTUP_FILE = "startup/miner_resume.lua"
 
 ----------------------------------------------------------------------
@@ -77,6 +78,7 @@ local SETTINGS = {
     comment = {
       "\"auto\" = away from the chest. With \"north\", \"east\", \"south\" or \"west\",",
       "north is where the turtle looks when you start the script.",
+      "\"right\", \"left\" and \"back\" are seen with the chest behind you.",
     } },
   { key = "main_height", old = "haupttunnel_hoehe", default = 5 },
   { key = "side_length", old = "seitengang_laenge", default = 16 },
@@ -208,6 +210,18 @@ local TEXTS = {
     en = "called back by radio",
     de = "per Funk gerufen",
   },
+  ready = {
+    en = "Waiting for a start by radio.",
+    de = "Warte auf einen Start per Funk.",
+  },
+  starts = {
+    en = "Last starts, newest first:",
+    de = "Letzte Starts, neuester zuerst:",
+  },
+  no_starts = {
+    en = "No start remembered yet.",
+    de = "Noch kein Start gemerkt.",
+  },
   parked = {
     en = "Waiting at the chest. Continue by radio or with: miner resume",
     de = "Warte an der Kiste. Weiter per Funk oder mit: miner resume",
@@ -216,6 +230,7 @@ local TEXTS = {
     en = "Continuing by radio...",
     de = "Mache weiter (per Funk)...",
   },
+  at_ready = { en = "Ready to start", de = "Bereit zum Start" },
   at_parked = { en = "Waiting at the chest", de = "Wartet an der Kiste" },
   at_done = { en = "Done, at the chest", de = "Fertig, an der Kiste" },
   at_stopped = { en = "Stopped, at the chest", de = "Beendet, an der Kiste" },
@@ -255,8 +270,8 @@ local TEXTS = {
     de = "depth muss 0 oder mindestens %d sein",
   },
   bad_direction = {
-    en = "Unknown direction '%s'. Use north, east, south, west or auto.",
-    de = "Unbekannte Richtung '%s'. Moeglich: north, east, south, west, auto.",
+    en = "Unknown direction '%s'. Use north, east, south, west, away, right, left or back.",
+    de = "Unbekannte Richtung '%s'. Moeglich: north, east, south, west, away, right, left, back.",
   },
   wait_chunk = {
     en = "Waiting for the area ahead to load...",
@@ -463,8 +478,8 @@ local TEXTS = {
     de = "Fertig. Erze: %d, Fackeln: %d, Treibstoff: %s",
   },
   help = {
-    en = "miner start      mine with the config sizes\nminer start 6 4  main tunnel 6, sides 4\nminer start 6 4 30 east  also 30 down, to the east\nminer resume     continue a stopped job\nminer test       self test at the chest\nSettings: edit %s",
-    de = "miner start      Mining laut Config\nminer start 6 4  Haupttunnel 6, Seiten 4\nminer start 6 4 30 east  dazu 30 tief, nach Osten\nminer resume     Auftrag fortsetzen\nminer test       Selbsttest an der Kiste\nEinstellungen: edit %s",
+    en = "miner start      mine with the config sizes\nminer start 6 4  main tunnel 6, sides 4\nminer start 6 4 30 east  also 30 down, to the east\nminer resume     continue a stopped job\nminer last       show the last starts\nminer test       self test at the chest\nSettings: edit %s",
+    de = "miner start      Mining laut Config\nminer start 6 4  Haupttunnel 6, Seiten 4\nminer start 6 4 30 east  dazu 30 tief, nach Osten\nminer resume     Auftrag fortsetzen\nminer last       letzte Starts zeigen\nminer test       Selbsttest an der Kiste\nEinstellungen: edit %s",
   },
 }
 
@@ -561,7 +576,7 @@ local function chestDirection() return job and job.chestDir or 2 end
 
 local stopRequested = false  -- true: drive to the chest and stop working
 local quitRequested = false  -- true: Q was pressed, the program ends there
-local phase                  -- "parked", "done", "stopped", "lost", "error", nil = working
+local phase                  -- "ready", "parked", "done", "stopped", "lost", "error", nil = working
 local trip                   -- "home", "chest" or "out" while not digging
 local problem                -- what the turtle is waiting for right now
 
@@ -1680,13 +1695,15 @@ end
 -- Resume after a restart
 ----------------------------------------------------------------------
 
-local function enableAutostart()
+-- "mode" is what the turtle does after a restart: "resume auto" or "standby".
+local function enableAutostart(mode)
   if fs.exists("startup") and not fs.isDir("startup") then
     say("no_autostart")
     return
   end
   fs.makeDir("startup")
-  writeFile(STARTUP_FILE, ("shell.run(%q, \"resume\", \"auto\")\n"):format("/" .. shell.getRunningProgram()))
+  writeFile(STARTUP_FILE, ("shell.run(%q, %s)\n"):format("/" .. shell.getRunningProgram(),
+    mode == "standby" and '"standby"' or '"resume", "auto"'))
 end
 
 local function disableAutostart()
@@ -1767,6 +1784,93 @@ end
 ----------------------------------------------------------------------
 -- Radio
 ----------------------------------------------------------------------
+local function wholeNumber(value, name, min)
+  local n = tonumber(value)
+  if not n or n < min or n % 1 ~= 0 then
+    error(t("whole_number", name, min), 0)
+  end
+  return n
+end
+
+local DIRECTIONS = {
+  north = 0, east = 1, south = 2, west = 3,
+  n = 0, e = 1, s = 2, w = 3, nord = 0, ost = 1, sued = 2,
+}
+-- Seen with the chest behind you. The value is the direction of the chest, seen
+-- along the main tunnel.
+local FROM_CHEST = {
+  auto = 2, away = 2, right = 1, back = 0, left = 3,
+  weg = 2, rechts = 1, hinten = 0, links = 3,
+}
+local FROM_CHEST_NAMES = { [0] = "back", "right", "away", "left" }
+
+-- Checks the sizes and returns a new job, or raises an error with a readable text.
+local function newJob(length, sideLength, depth, direction)
+  direction = tostring(direction or config.main_direction):lower()
+  if not DIRECTIONS[direction] and not FROM_CHEST[direction] then
+    error(t("bad_direction", direction), 0)
+  end
+  local new = {
+    length = wholeNumber(length or config.main_length, "main_length", 1),
+    height = wholeNumber(config.main_height, "main_height", 2),
+    sideLength = wholeNumber(sideLength or config.side_length, "side_length", 0),
+    sideHeight = wholeNumber(config.side_height, "side_height", 2),
+    spacing = wholeNumber(config.side_spacing, "side_spacing", 2),
+    -- "-40" means the same as "40": 40 blocks down.
+    depth = wholeNumber(math.abs(tonumber(depth or config.depth) or -0.5), "depth", 0),
+    direction = direction,
+    -- Progress: block z of the main tunnel, then block i of a side tunnel.
+    z = 0, stage = "column", i = 1, done = -1,
+    ores = 0, torches = 0,
+  }
+  new.flight = math.min(2, new.height - 1, new.sideHeight - 1)
+  wholeNumber(config.torch_spacing, "torch_spacing", 0)
+  local minimum = math.max(new.height, new.sideHeight) + 1
+  if new.depth > 0 then
+    if new.depth < minimum then error(t("depth_too_small", minimum), 0) end
+    new.stage, new.shaftY = "shaft", new.depth - 2
+  end
+  return new
+end
+
+-- The last starts. The direction is stored as seen from the chest, because after a
+-- job the turtle no longer looks to where it looked at the start.
+local MAX_STARTS = 5
+local function loadStarts()
+  local starts = fs.exists(STARTS_FILE) and textutils.unserialize(readFile(STARTS_FILE))
+  if type(starts) == "table" and starts[1] then return starts end
+  -- Jobs from before version 0.9 are only known while they are unfinished.
+  local state = loadState()
+  if not state then return {} end
+  local old = state.job
+  return { { length = old.length, side = old.sideLength, depth = old.depth,
+    direction = FROM_CHEST_NAMES[old.chestDir] } }
+end
+
+local function rememberStart(new)
+  local starts = loadStarts()
+  local start = { length = new.length, side = new.sideLength, depth = new.depth,
+    direction = FROM_CHEST_NAMES[new.chestDir], date = os.date("%d.%m. %H:%M") }
+  local newest = starts[1]
+  -- The same start again only gets a new date.
+  if newest and newest.length == start.length and newest.side == start.side
+    and newest.depth == start.depth and newest.direction == start.direction then
+    table.remove(starts, 1)
+  end
+  table.insert(starts, 1, start)
+  starts[MAX_STARTS + 1] = nil
+  writeFile(STARTS_FILE, textutils.serialize(starts))
+end
+
+local function showStarts()
+  local starts = loadStarts()
+  say(starts[1] and "starts" or "no_starts")
+  for _, start in ipairs(starts) do
+    if start.date then print(start.date) end
+    print(("  miner start %d %d %d %s"):format(start.length, start.side, start.depth, start.direction))
+  end
+end
+
 -- The turtle sends its status every few seconds and listens for commands from
 -- remote.lua. The same protocol is described there.
 
@@ -1777,6 +1881,10 @@ local STATUS_SECONDS = 2
 local MODEMS = { "computercraft:wireless_modem_advanced", "computercraft:wireless_modem_normal" }
 
 local modem
+local proposal               -- while waiting: sizes that the menu of the remote shows
+local resumable = false      -- while ready: true if there is an unfinished job
+local order                  -- received while waiting: { job = ... } or { resume = true }
+local lastToken              -- of the last start command, which the remote repeats
 
 local function findModem()
   modem = peripheral.find("modem", function(_, m) return m.isWireless() end)
@@ -1824,15 +1932,16 @@ local function activity()
 end
 
 local function sendStatus()
-  if not job or not (modem or findModem()) then return end
+  if not (job or phase) or not (modem or findModem()) then return end
   local status = {
     protocol = PROTOCOL, kind = "status",
     id = os.getComputerID(), name = radioName(), language = config.language,
-    phase = phase or "working", called = job.parked == true,
+    phase = phase or "working", called = job ~= nil and job.parked == true,
     activity = activity(), problem = problem,
-    fuel = turtle.getFuelLevel(), ores = job.ores,
+    fuel = turtle.getFuelLevel(), ores = job and job.ores or 0,
+    proposal = proposal, resumable = resumable, token = lastToken,
   }
-  if phase ~= "lost" then
+  if job and phase ~= "lost" then
     -- Seen from the chest along the main tunnel.
     status.ahead, status.right, status.up = pos.z, pos.x, pos.y - homeHeight()
   end
@@ -1842,12 +1951,23 @@ end
 
 local function handleCommand(message)
   if type(message) ~= "table" or message.protocol ~= PROTOCOL or message.kind ~= "command"
-    or message.to ~= os.getComputerID() or not job then return end
+    or message.to ~= os.getComputerID() or not (job or phase) then return end
   if message.command == "home" and not phase and not stopRequested then
     -- job.parked is saved, so the call also holds after a restart.
     job.parked, stopRequested = true, true
     saveState(lastAction)      -- a move or turn may be going on right now
-  elseif message.command == "continue" and job.parked and not quitRequested
+  elseif message.command == "continue" and phase == "ready" and resumable then
+    order = { resume = true }
+  elseif message.command == "start" and message.token ~= lastToken
+    and (phase == "ready" or phase == "done" or phase == "parked") then
+    lastToken = message.token
+    local ok, result = pcall(newJob, message.length, message.side, message.depth, message.direction)
+    if ok then
+      order, problem = { job = result }, nil
+    else
+      problem = result
+    end
+  elseif message.command == "continue" and job and job.parked and not quitRequested
     and (not phase or phase == "parked") then
     job.parked, stopRequested = nil, false
     saveState(lastAction)
@@ -1857,7 +1977,7 @@ local function handleCommand(message)
 end
 
 -- Handles keys and radio next to the work. While the turtle only waits (phase is
--- set) it returns on any key, or when a parked turtle has to continue.
+-- set) it returns on any key, or when the radio told it to go on.
 local function listen()
   sendStatus()
   local timer = os.startTimer(STATUS_SECONDS)
@@ -1868,7 +1988,7 @@ local function listen()
       timer = os.startTimer(STATUS_SECONDS)
     elseif event == "modem_message" then
       handleCommand(message)
-      if phase == "parked" and not job.parked then return end
+      if order or phase == "parked" and not job.parked then return end
     elseif event == "key" and phase then
       if p1 == keys.q then sleep(0.1) end   -- keeps the "q" off the command line
       return
@@ -1879,20 +1999,18 @@ local function listen()
   end
 end
 
--- Stays reachable by radio after the work until a key is pressed.
-local function beacon(newPhase)
-  phase, trip, problem = newPhase, nil, nil
+-- Stays reachable by radio while there is no work. Returns on any key, or with
+-- "order" set or a parked job that may continue.
+local function beacon(newPhase, newProblem)
+  phase, trip, problem = newPhase, nil, newProblem
   if not (modem or findModem()) then return end
+  local newest = loadStarts()[1]
+  proposal = newest or { length = config.main_length, side = config.side_length,
+    depth = config.depth, direction = config.main_direction }
+  resumable = phase == "ready" and loadState() ~= nil
   say("radio_stays_on")
   listen()
-end
-
-local function wholeNumber(value, name, min)
-  local n = tonumber(value)
-  if not n or n < min or n % 1 ~= 0 then
-    error(t("whole_number", name, min), 0)
-  end
-  return n
+  proposal, resumable = nil, false
 end
 
 -- Works until the job is done or the turtle has to stop, then unloads.
@@ -1919,6 +2037,7 @@ end
 
 -- Runs the job from the chest until it is done or Q is pressed. When called back
 -- by radio, the turtle waits at the chest until it is told to continue.
+-- Returns "done", or nil if someone ended it. "order" may hold a new job then.
 local function runJob()
   saving = true
   saveState()
@@ -1930,6 +2049,7 @@ local function runJob()
     if job.parked then
       say("parked")
       beacon("parked")
+      if order then return end
       if job.parked then break end
       phase = nil
     end
@@ -1945,83 +2065,56 @@ local function runJob()
     say("resume_hint")
   end
   say("done", job.ores, job.torches, tostring(turtle.getFuelLevel()))
-  if finished then
-    beacon("done")
-  else
-    phase, trip = "stopped", nil
-    sendStatus()
-  end
+  if finished then return "done" end
+  phase, trip = "stopped", nil
+  sendStatus()
 end
 
-local DIRECTIONS = {
-  auto = false, north = 0, east = 1, south = 2, west = 3,
-  n = 0, e = 1, s = 2, w = 3, nord = 0, ost = 1, sued = 2,
-}
+-- Forgets everything about the job before.
+local function reset()
+  phase, trip, problem = nil, nil, nil
+  stopRequested, quitRequested = false, false
+  saving, airOnly, wet = false, false, false
+  trail, currentVein, otherGuesses = {}, nil, {}
+end
 
-local function start(length, sideLength, depth, direction)
-  direction = tostring(direction or config.main_direction):lower()
-  if DIRECTIONS[direction] == nil then error(t("bad_direction", direction), 0) end
-
-  local new = {
-    length = wholeNumber(length or config.main_length, "main_length", 1),
-    height = wholeNumber(config.main_height, "main_height", 2),
-    sideLength = wholeNumber(sideLength or config.side_length, "side_length", 0),
-    sideHeight = wholeNumber(config.side_height, "side_height", 2),
-    spacing = wholeNumber(config.side_spacing, "side_spacing", 2),
-    -- "-40" means the same as "40": 40 blocks down.
-    depth = wholeNumber(math.abs(tonumber(depth or config.depth) or -0.5), "depth", 0),
-    -- Progress: block z of the main tunnel, then block i of a side tunnel.
-    z = 0, stage = "column", i = 1, done = -1,
-    ores = 0, torches = 0,
-  }
-  new.flight = math.min(2, new.height - 1, new.sideHeight - 1)
-  wholeNumber(config.torch_spacing, "torch_spacing", 0)
-  local minimum = math.max(new.height, new.sideHeight) + 1
-  if new.depth > 0 then
-    if new.depth < minimum then error(t("depth_too_small", minimum), 0) end
-    new.stage, new.shaftY = "shaft", new.depth - 2
-  end
-
+-- Starts a new job at the chest. Returns what the turtle waits for afterwards
+-- and a problem, if there is one.
+local function start(new)
+  reset()
   say("start_main", VERSION, new.length, new.height)
   say("start_side", new.sideLength, new.sideHeight)
   say("press_q")
-  setUpRadio()
   local turns = findChest()
   if not turns then
     say("no_chest_found")
-    return
+    return "ready", t("no_chest_found")
   end
+  local compass = DIRECTIONS[new.direction]
   -- The direction the turtle looked in at the start counts as north.
-  new.chestDir = 2
-  if DIRECTIONS[direction] then new.chestDir = (turns - DIRECTIONS[direction]) % 4 end
+  new.chestDir = compass and (turns - compass) % 4 or FROM_CHEST[new.direction]
   job = new
   pos = { x = 0, y = new.depth, z = 0, dir = new.chestDir }
-  runJob()
+  rememberStart(new)
+  return runJob()
 end
 
--- The turtle does not know the way home. It stays reachable, so that the remote
--- shows how far away it is, also after another restart.
-local function waitForHelp()
-  say("lost")
-  enableAutostart()
-  beacon("lost")
-  disableAutostart()
-end
-
--- "auto" is set when the startup file runs this after a restart.
+-- "auto" is set when the startup file runs this after a restart. Returns the same
+-- as start.
 local function resume(auto)
+  reset()
   local state = loadState()
   if not state then
-    disableAutostart()
+    if auto then return "ready" end
     say("nothing_to_resume")
     return
   end
   say("resuming", VERSION)
   say("press_q")
-  setUpRadio()
   if auto and state.job.lost then
     job = state.job
-    return waitForHelp()
+    say("lost")
+    return "lost"
   end
   if not auto then state.job.parked = nil end
   if state.job.parked then stopRequested = true end
@@ -2030,22 +2123,59 @@ local function resume(auto)
   trail = {}
   saving = true
   saveState()
-  if not found then return waitForHelp() end
-  runJob()
+  if not found then
+    -- It stays reachable, so that the remote shows how far away it is.
+    say("lost")
+    return "lost"
+  end
+  return runJob()
+end
+
+-- Waits for orders by radio and carries them out, until a key is pressed.
+local function serve(waitFor, newProblem)
+  while waitFor or order do
+    if not order and (modem or findModem()) then
+      -- After a restart a lost turtle calls for help again, others wait again.
+      enableAutostart(waitFor == "lost" and "resume" or "standby")
+      if waitFor == "ready" then say("ready") end
+      beacon(waitFor, newProblem)
+    end
+    local received = order
+    order = nil
+    if not received then break end
+    if received.job then
+      waitFor, newProblem = start(received.job)
+    else
+      waitFor, newProblem = resume()
+    end
+  end
+  disableAutostart()
 end
 
 ----------------------------------------------------------------------
 
 local command, arg1, arg2, arg3, arg4 = ...
-if command == "test" then
+if command == "last" then
+  showStarts()
+  return
+end
+if command == "start" then
+  local new = newJob(arg1, arg2, arg3, arg4)
   setUpRadio()
-  selfTest()
-elseif command == "start" then
-  start(arg1, arg2, arg3, arg4)
+  local waitFor, newProblem = start(new)
+  -- Without a chest there is nothing to wait for, the player is right here.
+  if newProblem then return end
+  serve(waitFor)
 elseif command == "resume" then
-  resume(arg1 == "auto")
+  setUpRadio()
+  serve(resume(arg1 == "auto"))
 else
   print("miner " .. VERSION)
   setUpRadio()
-  say("help", CONFIG_FILE)
+  if command == "test" then
+    selfTest()
+  else
+    if command ~= "standby" then say("help", CONFIG_FILE) end
+    serve("ready")
+  end
 end
